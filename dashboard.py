@@ -1403,6 +1403,13 @@ exact stop price, so real trading would differ (slippage, spreads). Win rate cou
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
+    def _write_body(self, body: bytes) -> None:
+        try:
+            self.wfile.write(body)
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            self.close_connection = True
+
     def do_GET(self):                                       # noqa: N802 (stdlib name)
         url = urlparse(self.path)
         if url.path == "/ws":
@@ -1422,8 +1429,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-store")
             self.send_header("Access-Control-Allow-Origin", "*")
             self.end_headers()
-            self.wfile.write(body)
-            self.wfile.flush()
+            self._write_body(body)
             return
         if url.path != "/":
             self.send_error(404)
@@ -1435,8 +1441,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
-        self.wfile.write(body)
-        self.wfile.flush()
+        self._write_body(body)
 
     def log_message(self, *args):                           # keep the console quiet
         pass
