@@ -704,6 +704,82 @@ class PositionStatusAndRefreshTests(unittest.TestCase):
             self.assertIn("OPEN (Broker Qty: 250)", report2["RELIANCE"]["position_status"])
             self.assertEqual(pos.entry, 107.5)
 
+    def test_10s_status_check_manual_close_captures_exit_order_id_and_price(self):
+        """When an active trade is manually closed on broker, capture its SELL order_id and exit price."""
+        cfg = Settings(
+            trading_mode="live",
+            max_risk_per_trade=10000.0,
+            enforce_risk_limit=False,
+        )
+        t0 = int(datetime(2026, 11, 9, 9, 20).timestamp())
+        pos = Position(
+            symbol="RELIANCE", direction="CALL", contract=self.contract, lots=1,
+            entry_ts=t0, entry=105.0, initial_stop=95.0, stop=106.0, risk=10.0,
+            trailing=True, status="OPEN", last_price=108.0, mode="live",
+            order_id="ORD100", executed_entry=105.0,
+        )
+        mock_broker = mock.MagicMock()
+        mock_broker.quotes.return_value = {}
+        mock_broker.get_positions.return_value = [
+            {"security_id": "51011", "symbol": "RELIANCE26NOV2800CE", "net_qty": 0}
+        ]
+        mock_broker.get_order_list.return_value = [
+            {"order_id": "ORD100", "status": "EXECUTED", "action": "BUY", "symbol": "RELIANCE26NOV2800CE", "average_price": 105.0},
+            {"order_id": "MAN_SELL_777", "status": "EXECUTED", "action": "SELL", "symbol": "RELIANCE26NOV2800CE", "average_price": 112.5},
+        ]
+        mock_broker.get_trade_list.return_value = [
+            {"order_id": "ORD100", "action": "BUY", "symbol": "RELIANCE26NOV2800CE", "price": 105.0},
+            {"order_id": "MAN_SELL_777", "action": "SELL", "symbol": "RELIANCE26NOV2800CE", "price": 112.5},
+        ]
+
+        movers = [{"symbol": "RELIANCE", "direction": "CALL", "security_id": "2885", "close": 2800.0}]
+        picks = {"RELIANCE": self.contract}
+        session = run.LiveTradeSession(cfg, mock_broker, movers, picks, [pos])
+
+        with mock.patch("run.today", return_value="2026-11-09"):
+            report = session.check_status_10s()
+
+        self.assertEqual(pos.status, "EXIT_EXTERNAL")
+        self.assertEqual(pos.exit_order_id, "MAN_SELL_777")
+        self.assertEqual(pos.exit_price, 112.5)
+        self.assertEqual(pos.executed_exit, 112.5)
+        self.assertIn("MAN_SELL_777", report["RELIANCE"]["position_status"])
+
+    def test_10s_status_check_syncs_closed_trade_exit_price_from_order_id(self):
+        """Already-closed trade with exit_order_id syncs exact fill price from broker trade book."""
+        cfg = Settings(
+            trading_mode="live",
+            max_risk_per_trade=10000.0,
+            enforce_risk_limit=False,
+        )
+        t0 = int(datetime(2026, 11, 9, 9, 20).timestamp())
+        pos = Position(
+            symbol="RELIANCE", direction="CALL", contract=self.contract, lots=1,
+            entry_ts=t0, entry=105.0, initial_stop=95.0, stop=106.0, risk=10.0,
+            trailing=True, status="EXIT_STOP", last_price=106.0, exit_price=106.0,
+            exit_ts=t0 + 300, mode="live", order_id="ORD100", exit_order_id="EXIT_999",
+            executed_entry=105.0,
+        )
+        mock_broker = mock.MagicMock()
+        mock_broker.quotes.return_value = {}
+        mock_broker.get_positions.return_value = []
+        mock_broker.get_order_list.return_value = [
+            {"order_id": "EXIT_999", "status": "EXECUTED", "action": "SELL", "symbol": "RELIANCE26NOV2800CE", "average_price": 105.8},
+        ]
+        mock_broker.get_trade_list.return_value = [
+            {"order_id": "EXIT_999", "action": "SELL", "symbol": "RELIANCE26NOV2800CE", "price": 105.8},
+        ]
+
+        movers = [{"symbol": "RELIANCE", "direction": "CALL", "security_id": "2885", "close": 2800.0}]
+        picks = {"RELIANCE": self.contract}
+        session = run.LiveTradeSession(cfg, mock_broker, movers, picks, [pos])
+
+        with mock.patch("run.today", return_value="2026-11-09"):
+            session.check_status_10s()
+
+        self.assertEqual(pos.exit_price, 105.8)
+        self.assertEqual(pos.executed_exit, 105.8)
+
 
 if __name__ == "__main__":
     unittest.main()

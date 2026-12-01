@@ -14,6 +14,7 @@ import base64
 import csv
 import hashlib
 import json
+import os
 import re
 import socket
 import struct
@@ -31,10 +32,20 @@ DATA = ROOT / "data"
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 REFRESH_SECONDS = 30
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+BROKER_SYNC_INTERVAL = 5.0
+
+_PENDING_ORDER_STATUSES = {
+    "PENDING", "OPEN", "ORDERED", "REQUESTED", "TRANSIT", "TRIGGER PENDING",
+    "OPEN PENDING", "VALIDATION PENDING", "MODIFY PENDING", "MODIFY VALIDATION PENDING",
+    "AFTER_MARKET_ORDER_REQ_RECEIVED", "PLACED",
+}
 
 _WS_CLIENTS: dict[socket.socket, str] = {}
 _CLIENTS_LOCK = threading.Lock()
 _WATCHER_STARTED = False
+_SYNC_LOCK = threading.Lock()
+_LAST_BROKER_SYNC: dict[str, float] = {}
+_BROKER_CACHE = None
 
 
 # ------------------------------------------------------------------ formatting
@@ -70,7 +81,301 @@ def _read_rows(path) -> list[dict]:
         return []
 
 
-def load_trades(day: str) -> list[dict]:
+def _get_live_broker():
+    """Return a cached live broker instance when trading_mode == 'live', else None."""
+    global _BROKER_CACHE
+    if _BROKER_CACHE is not None:
+        return _BROKER_CACHE
+    try:
+        from settings import load_settings
+        from broker import get_broker
+        cfg = load_settings()
+        if getattr(cfg, "trading_mode", "paper") != "live":
+            return None
+        _BROKER_CACHE = get_broker(cfg)
+        return _BROKER_CACHE
+    except Exception:
+        return None
+
+
+def _recalc_trade_metrics(t: dict) -> None:
+    """Recompute derived P&L, R-multiple, capital_used, and price change fields."""
+    qty = int(float(t.get("qty") or 0))
+    entry = float(t.get("entry") or 0.0)
+    ltp = float(t.get("ltp") or t.get("exit_or_last") or entry)
+    init_stop = float(t.get("initial_stop") or 0.0)
+    risk = abs(entry - init_stop) if abs(entry - init_stop) > 0 else 1.0
+    diff = round(ltp - entry, 2)
+    t["capital_used"] = round(entry * qty, 2)
+    t["price_change"] = diff
+    t["price_change_pct"] = round((diff / entry * 100) if entry else 0.0, 2)
+    t["pnl"] = round((ltp - entry) * qty, 2)
+    t["r_multiple"] = round((ltp - entry) / risk, 2)
+
+
+def _match_broker_item(item: dict, sym: str) -> bool:
+    b_sym = str(item.get("symbol") or item.get("trading_symbol") or item.get("tradingSymbol") or item.get("stock_code") or "")
+    sec_id = str(item.get("security_id") or item.get("securityId") or item.get("scrip_code") or "")
+    if sym and b_sym and (sym in b_sym or b_sym in sym):
+        return True
+    if sym and sec_id and sym in sec_id:
+        return True
+    return False
+
+
+def _find_sell_order_and_trade(sym: str, broker_orders: list[dict], broker_trades: list[dict],
+                               exit_order_id: str = "") -> tuple[str, float]:
+    """Find a matching SELL order ID and executed price from broker trades/orders."""
+    found_oid = exit_order_id or ""
+    found_px = 0.0
+
+    if isinstance(broker_trades, list):
+        matched_t = None
+        if found_oid:
+            matched_t = next(
+                (t for t in broker_trades if isinstance(t, dict) and str(t.get("order_id") or "") == found_oid),
+                None,
+            )
+        if matched_t is None:
+            for t in reversed(broker_trades):
+                if not isinstance(t, dict):
+                    continue
+                act = str(t.get("action") or t.get("txn_type") or t.get("transaction_type") or t.get("side") or "").upper()
+                if act in ("SELL", "S") and _match_broker_item(t, sym):
+                    matched_t = t
+                    break
+        if matched_t:
+            t_oid = str(matched_t.get("order_id") or "").strip()
+            if t_oid and not found_oid:
+                found_oid = t_oid
+            px = float(matched_t.get("price") or matched_t.get("trade_price") or matched_t.get("average_price") or 0.0)
+            if px > 0:
+                found_px = px
+
+    if isinstance(broker_orders, list) and (not found_oid or found_px <= 0):
+        matched_o = None
+        if found_oid:
+            matched_o = next(
+                (o for o in broker_orders
+                 if isinstance(o, dict) and str(o.get("order_id") or o.get("order_reference") or "") == found_oid),
+                None,
+            )
+        if matched_o is None:
+            for o in reversed(broker_orders):
+                if not isinstance(o, dict):
+                    continue
+                act = str(o.get("action") or o.get("txn_type") or o.get("transaction_type") or o.get("side") or "").upper()
+                st = str(o.get("status") or o.get("order_status") or "").upper()
+                if act in ("SELL", "S") and st not in ("REJECTED", "CANCELLED") and _match_broker_item(o, sym):
+                    matched_o = o
+                    break
+        if matched_o:
+            o_oid = str(matched_o.get("order_id") or matched_o.get("order_reference") or "").strip()
+            if o_oid and not found_oid:
+                found_oid = o_oid
+            if found_px <= 0:
+                avg_px = float(matched_o.get("average_price") or matched_o.get("price") or 0.0)
+                if avg_px > 0:
+                    found_px = avg_px
+
+    return found_oid, found_px
+
+
+def _write_trades_csv(day: str, trades: list[dict]) -> None:
+    """Atomically persist updated trades back to data/<day>/trades.csv."""
+    path = DATA / day / "trades.csv"
+    if not path.parent.exists():
+        return
+    fieldnames = None
+    if path.exists():
+        try:
+            with path.open(encoding="utf-8") as fh:
+                reader = csv.DictReader(fh)
+                if reader.fieldnames:
+                    fieldnames = list(reader.fieldnames)
+        except OSError:
+            pass
+    if not fieldnames:
+        fieldnames = [
+            "symbol", "direction", "option", "strike", "expiry", "lots", "qty", "capital_used",
+            "entry_time", "entry", "initial_stop", "stop_now", "trail_sl", "exit_time",
+            "exit_or_last", "ltp", "price_change", "price_change_pct", "pnl", "r_multiple",
+            "trailing", "status", "mode", "order_id", "exit_order_id",
+        ]
+    for extra in ("order_id", "exit_order_id"):
+        if extra not in fieldnames and any(extra in t for t in trades):
+            fieldnames.append(extra)
+
+    tmp = path.with_suffix(".csv.tmp")
+    with tmp.open("w", newline="", encoding="utf-8") as fh:
+        writer = csv.DictWriter(fh, fieldnames=fieldnames, extrasaction="ignore")
+        writer.writeheader()
+        for t in trades:
+            writer.writerow({k: t.get(k, "") for k in fieldnames})
+    os.replace(tmp, path)
+
+
+def sync_trades_with_broker(day: str, trades: list[dict], broker=None, force: bool = False) -> list[dict]:
+    """Fetch live order/trade/position status from the broker API for today's live trades."""
+    today_str = datetime.now(IST).strftime("%Y-%m-%d")
+    if day != today_str or not trades:
+        return trades
+    if not any(t.get("mode") == "live" or t.get("order_id") for t in trades):
+        return trades
+
+    now = time.time()
+    if broker is None and not force and (now - _LAST_BROKER_SYNC.get(day, 0.0)) < BROKER_SYNC_INTERVAL:
+        return trades
+
+    with _SYNC_LOCK:
+        now = time.time()
+        if broker is None and not force and (now - _LAST_BROKER_SYNC.get(day, 0.0)) < BROKER_SYNC_INTERVAL:
+            return trades
+        b = broker or _get_live_broker()
+        if b is None:
+            return trades
+        _LAST_BROKER_SYNC[day] = now
+
+        broker_orders: list[dict] = []
+        broker_trades: list[dict] = []
+        broker_positions: list[dict] = []
+        positions_fetched = False
+        try:
+            if hasattr(b, "get_order_list"):
+                res = b.get_order_list(day)
+                if isinstance(res, list):
+                    broker_orders = res
+        except Exception:
+            pass
+        try:
+            if hasattr(b, "get_trade_list"):
+                res = b.get_trade_list(day)
+                if isinstance(res, list):
+                    broker_trades = res
+        except Exception:
+            pass
+        try:
+            if hasattr(b, "get_positions"):
+                res = b.get_positions()
+                if isinstance(res, list):
+                    broker_positions = res
+                    positions_fetched = True
+        except Exception:
+            pass
+
+        changed = False
+        for t in trades:
+            if t.get("mode") != "live" and not t.get("order_id"):
+                continue
+            sym = t.get("symbol", "")
+            oid = str(t.get("order_id") or "").strip()
+            ord_st = ""
+
+            # 1. Sync entry order / executed entry price
+            if oid:
+                matched_buy_t = next(
+                    (bt for bt in broker_trades if isinstance(bt, dict) and str(bt.get("order_id") or "") == oid),
+                    None,
+                )
+                if matched_buy_t and float(matched_buy_t.get("price") or 0.0) > 0:
+                    exec_entry = float(matched_buy_t["price"])
+                    if abs(exec_entry - float(t.get("entry") or 0.0)) > 1e-6:
+                        t["entry"] = exec_entry
+                        _recalc_trade_metrics(t)
+                        changed = True
+
+                matched_o = next(
+                    (o for o in broker_orders
+                     if isinstance(o, dict) and str(o.get("order_id") or o.get("order_reference") or "") == oid),
+                    None,
+                )
+                if matched_o:
+                    ord_st = str(matched_o.get("status") or matched_o.get("order_status") or "").upper()
+                    avg_px = float(matched_o.get("average_price") or matched_o.get("price") or 0.0)
+                    if avg_px > 0 and not matched_buy_t and abs(avg_px - float(t.get("entry") or 0.0)) > 1e-6:
+                        t["entry"] = avg_px
+                        _recalc_trade_metrics(t)
+                        changed = True
+                    if ord_st in ("REJECTED", "CANCELLED") and t.get("status") in ("OPEN", "PENDING"):
+                        t["status"] = f"ORDER_{ord_st}"
+                        t["pnl"] = 0.0
+                        t["r_multiple"] = 0.0
+                        changed = True
+
+            # 2. Sync open/pending position with broker positions
+            if positions_fetched and t.get("status") in ("OPEN", "PENDING"):
+                b_match = next(
+                    (bp for bp in broker_positions if isinstance(bp, dict) and _match_broker_item(bp, sym)),
+                    None,
+                )
+                net_qty = 0.0
+                if b_match is not None:
+                    net_qty = float(
+                        b_match.get("net_qty") or b_match.get("netQty") or b_match.get("net_quantity")
+                        or b_match.get("quantity") or b_match.get("qty") or 0.0
+                    )
+
+                if b_match is not None and net_qty > 0:
+                    if t["status"] == "PENDING":
+                        t["status"] = "OPEN"
+                        changed = True
+                    bp_px = float(
+                        b_match.get("ltp") or b_match.get("last_price")
+                        or b_match.get("current_price") or b_match.get("market_price") or 0.0
+                    )
+                    if bp_px > 0 and abs(bp_px - float(t.get("ltp") or 0.0)) > 1e-6:
+                        t["ltp"] = bp_px
+                        t["exit_or_last"] = bp_px
+                        _recalc_trade_metrics(t)
+                        changed = True
+                else:
+                    entry_filled = (
+                        t["status"] == "OPEN"
+                        or ord_st in ("COMPLETE", "EXECUTED", "TRADED", "FILLED")
+                        or (oid and any(isinstance(bt, dict) and str(bt.get("order_id") or "") == oid for bt in broker_trades))
+                    )
+                    if entry_filled:
+                        sell_oid, sell_px = _find_sell_order_and_trade(
+                            sym, broker_orders, broker_trades, exit_order_id=str(t.get("exit_order_id") or "")
+                        )
+                        if sell_oid and t.get("exit_order_id") != sell_oid:
+                            t["exit_order_id"] = sell_oid
+                        if sell_px > 0:
+                            t["exit_or_last"] = sell_px
+                            t["ltp"] = sell_px
+                        if not t.get("exit_time"):
+                            t["exit_time"] = datetime.now(IST).strftime("%H:%M:%S")
+                        t["status"] = "EXIT_EXTERNAL"
+                        _recalc_trade_metrics(t)
+                        changed = True
+                    elif ord_st in _PENDING_ORDER_STATUSES and t["status"] != "PENDING":
+                        t["status"] = "PENDING"
+                        changed = True
+
+            # 3. For already-closed trades, ensure exit_order_id and executed exit price are accurate
+            elif t.get("status") not in ("OPEN", "PENDING", "ORDER_REJECTED", "ORDER_CANCELLED"):
+                sell_oid, sell_px = _find_sell_order_and_trade(
+                    sym, broker_orders, broker_trades, exit_order_id=str(t.get("exit_order_id") or "")
+                )
+                if sell_oid and not t.get("exit_order_id"):
+                    t["exit_order_id"] = sell_oid
+                    changed = True
+                if sell_px > 0 and abs(sell_px - float(t.get("exit_or_last") or 0.0)) > 1e-6:
+                    t["exit_or_last"] = sell_px
+                    t["ltp"] = sell_px
+                    _recalc_trade_metrics(t)
+                    changed = True
+
+        if changed:
+            try:
+                _write_trades_csv(day, trades)
+            except Exception:
+                pass
+
+    return trades
+
+
+def load_trades(day: str, sync_broker: bool = True) -> list[dict]:
     trades = []
     rows = _read_rows(DATA / day / "trades.csv")
     if not rows:
@@ -108,6 +413,8 @@ def load_trades(day: str) -> list[dict]:
             trades.append(row)
         except (KeyError, ValueError, TypeError):
             continue                                     # skip a malformed row, keep the rest
+    if sync_broker:
+        trades = sync_trades_with_broker(day, trades)
     return trades
 
 
@@ -260,6 +567,9 @@ WS_SCRIPT = """<script>
 
     function updateDOM(data) {
         if (!data) return;
+        const mainEl = document.querySelector('main');
+        const pageDay = mainEl ? mainEl.getAttribute('data-day') : null;
+        if (pageDay && data.day && data.day !== pageDay) return;
         lastUpdateTs = Date.now();
         if (data.html) {
             if (data.html.active_banner !== undefined) {
@@ -359,7 +669,8 @@ WS_SCRIPT = """<script>
 </script>"""
 
 STATUS = {"OPEN": "Open", "PENDING": "Pending", "EXIT_STOP": "Stop hit", "EXIT_FORCED": "Time exit",
-          "EXIT_DAILY_LOSS": "Daily-loss exit", "EXIT_EXTERNAL": "External exit"}
+          "EXIT_DAILY_LOSS": "Daily-loss exit", "EXIT_EXTERNAL": "External exit",
+          "ORDER_REJECTED": "Rejected", "ORDER_CANCELLED": "Cancelled"}
 
 
 def card(key: str, value: str, sub: str = "", cls: str = "") -> str:
@@ -562,6 +873,8 @@ def get_trade_update_payload(target_day: str) -> dict:
                 "r_multiple": t.get("r_multiple"),
                 "status": t.get("status"),
                 "trailing": t.get("trailing"),
+                "order_id": t.get("order_id", ""),
+                "exit_order_id": t.get("exit_order_id", ""),
             }
             for t in trades
         ],
@@ -586,7 +899,7 @@ def broadcast_trade_update(day: str | None = None) -> None:
     with _CLIENTS_LOCK:
         dead = []
         for sock, client_day in list(_WS_CLIENTS.items()):
-            if client_day == target_day or client_day == today_str:
+            if client_day == target_day:
                 try:
                     sock.sendall(frame)
                 except Exception:
@@ -597,26 +910,26 @@ def broadcast_trade_update(day: str | None = None) -> None:
 
 def _trade_watcher():
     last_mtimes: dict[str, float] = {}
-    last_broadcast_ts: float = 0.0
+    last_broadcast_ts: dict[str, float] = {}
     while True:
         try:
             time.sleep(0.5)
             now = time.time()
             today_str = datetime.now(IST).strftime("%Y-%m-%d")
             with _CLIENTS_LOCK:
-                days_to_check = set(_WS_CLIENTS.values()) | {today_str}
-                has_clients = bool(_WS_CLIENTS)
+                client_days = set(_WS_CLIENTS.values())
+                days_to_check = client_days | {today_str}
 
-            force_periodic = (has_clients and (now - last_broadcast_ts >= 1.5))
             for d in days_to_check:
                 trades_file = DATA / d / "trades.csv"
                 if trades_file.exists():
                     try:
                         mtime = trades_file.stat().st_mtime
+                        force_periodic = (d in client_days) and (now - last_broadcast_ts.get(d, 0.0) >= 1.5)
                         if mtime != last_mtimes.get(d, 0.0) or force_periodic:
                             last_mtimes[d] = mtime
                             broadcast_trade_update(d)
-                            last_broadcast_ts = now
+                            last_broadcast_ts[d] = now
                     except Exception:
                         pass
         except Exception:
@@ -670,7 +983,7 @@ def render(requested_day: str | None = None) -> str:
     ws_script = WS_SCRIPT if live else ""
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">{refresh}
-<title>F&amp;O Momentum - Paper Dashboard</title><style>{CSS}</style></head><body><main>
+<title>F&amp;O Momentum - Paper Dashboard</title><style>{CSS}</style></head><body><main data-day="{escape(day)}">
 <header><h1>F&amp;O Momentum Dashboard <span class="badge">PAPER ONLY</span></h1>
 <span class="muted"><span id="updated-time-text">Updated {escape(now)}</span>{refresh_note} <span id="ws-badge" class="badge"></span></span></header>
 <nav>{nav}</nav>
