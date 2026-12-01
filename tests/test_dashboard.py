@@ -279,6 +279,7 @@ class BrokerSyncTests(unittest.TestCase):
         self.patch = mock.patch.object(dashboard, "DATA", self.root)
         self.patch.start()
         dashboard._LAST_BROKER_SYNC.clear()
+        dashboard._BROKER_TRADES_CACHE.clear()
 
     def tearDown(self):
         self.patch.stop()
@@ -302,10 +303,10 @@ class BrokerSyncTests(unittest.TestCase):
 
         mock_broker = mock.MagicMock()
         mock_broker.get_order_list.return_value = [
-            {"order_id": "ORD101", "status": "EXECUTED", "average_price": 101.0}
+            {"order_id": "ORD101", "status": "EXECUTED", "action": "BUY", "symbol": "RELIANCE", "average_price": 101.0}
         ]
         mock_broker.get_trade_list.return_value = [
-            {"order_id": "ORD101", "action": "BUY", "symbol": "RELIANCE", "price": 101.0}
+            {"order_id": "ORD101", "action": "BUY", "symbol": "RELIANCE", "price": 101.0, "qty": 100}
         ]
         mock_broker.get_positions.return_value = [
             {"symbol": "RELIANCE26DEC1400CE", "net_qty": 100, "ltp": 111.0}
@@ -320,7 +321,7 @@ class BrokerSyncTests(unittest.TestCase):
         self.assertEqual(trades[0]["ltp"], 111.0)
         self.assertEqual(trades[0]["pnl"], 1000.0)
 
-    def test_sync_manual_close_captures_exit_order_id_and_updates_csv(self):
+    def test_sync_manual_close_captures_exit_order_id(self):
         today_str = dashboard.datetime.now(dashboard.IST).strftime("%Y-%m-%d")
         row = dict(trade("RELIANCE", 500.0, status="OPEN"),
                    entry=100.0, initial_stop=90.0, stop_now=102.0, trail_sl=102.0,
@@ -334,8 +335,8 @@ class BrokerSyncTests(unittest.TestCase):
             {"order_id": "SELL_MAN_42", "status": "EXECUTED", "action": "SELL", "symbol": "RELIANCE", "average_price": 115.0},
         ]
         mock_broker.get_trade_list.return_value = [
-            {"order_id": "ORD101", "action": "BUY", "symbol": "RELIANCE", "price": 100.0},
-            {"order_id": "SELL_MAN_42", "action": "SELL", "symbol": "RELIANCE", "price": 115.0},
+            {"order_id": "ORD101", "action": "BUY", "symbol": "RELIANCE", "price": 100.0, "qty": 100},
+            {"order_id": "SELL_MAN_42", "action": "SELL", "symbol": "RELIANCE", "price": 115.0, "qty": 100},
         ]
         mock_broker.get_positions.return_value = [
             {"symbol": "RELIANCE", "net_qty": 0}
@@ -349,12 +350,6 @@ class BrokerSyncTests(unittest.TestCase):
         self.assertEqual(trades[0]["exit_or_last"], 115.0)
         self.assertEqual(trades[0]["pnl"], 1500.0)
 
-        # Verify persisted to trades.csv
-        persisted = dashboard.load_trades(today_str, sync_broker=False)
-        self.assertEqual(persisted[0]["status"], "EXIT_EXTERNAL")
-        self.assertEqual(persisted[0]["exit_order_id"], "SELL_MAN_42")
-        self.assertEqual(persisted[0]["exit_or_last"], 115.0)
-
     def test_sync_trailed_out_updates_exact_exit_price_from_exit_order_id(self):
         today_str = dashboard.datetime.now(dashboard.IST).strftime("%Y-%m-%d")
         row = dict(trade("TCS", 500.0, status="EXIT_STOP", trailing=True),
@@ -365,19 +360,21 @@ class BrokerSyncTests(unittest.TestCase):
 
         mock_broker = mock.MagicMock()
         mock_broker.get_order_list.return_value = [
+            {"order_id": "ORD201", "status": "EXECUTED", "action": "BUY", "symbol": "TCS", "average_price": 100.0},
             {"order_id": "EXIT202", "status": "EXECUTED", "action": "SELL", "symbol": "TCS", "average_price": 104.5},
         ]
         mock_broker.get_trade_list.return_value = [
-            {"order_id": "EXIT202", "action": "SELL", "symbol": "TCS", "price": 104.5},
+            {"order_id": "ORD201", "action": "BUY", "symbol": "TCS", "price": 100.0, "qty": 100},
+            {"order_id": "EXIT202", "action": "SELL", "symbol": "TCS", "price": 104.5, "qty": 100},
         ]
         mock_broker.get_positions.return_value = []
 
         with mock.patch.object(dashboard, "_get_live_broker", return_value=mock_broker):
             trades = dashboard.load_trades(today_str)
+            html = dashboard.render(today_str)
 
         self.assertEqual(trades[0]["exit_or_last"], 104.5)
         self.assertEqual(trades[0]["pnl"], 450.0)
-        html = dashboard.render(today_str)
         self.assertIn("Trailed out", html)
 
     def test_sync_rejected_order_updates_status(self):
@@ -397,10 +394,50 @@ class BrokerSyncTests(unittest.TestCase):
 
         with mock.patch.object(dashboard, "_get_live_broker", return_value=mock_broker):
             trades = dashboard.load_trades(today_str)
+            html = dashboard.render(today_str)
 
         self.assertEqual(trades[0]["status"], "ORDER_REJECTED")
-        html = dashboard.render(today_str)
         self.assertIn("Rejected", html)
+
+    def test_broker_trades_without_local_csv_and_ignores_ghost_csv(self):
+        """Dashboard builds today's trade list purely from broker API (even with no trades.csv or stale CSV)."""
+        today_str = dashboard.datetime.now(dashboard.IST).strftime("%Y-%m-%d")
+        # Write a stale ghost trade in local CSV that does NOT exist on broker
+        ghost = dict(trade("GHOST_LOCAL", 9999.0, status="OPEN"), mode="live", order_id="OLD_GHOST")
+        self._write_live_day(today_str, [ghost])
+
+        mock_broker = mock.MagicMock()
+        mock_broker.get_order_list.return_value = [
+            {"order_id": "B_ORD1", "status": "EXECUTED", "action": "BUY", "symbol": "SBIN26DEC800CE", "security_id": "9001"},
+            {"order_id": "B_ORD2", "status": "EXECUTED", "action": "BUY", "symbol": "HDFC26DEC1600PE", "security_id": "9002"},
+            {"order_id": "B_SELL2", "status": "EXECUTED", "action": "SELL", "symbol": "HDFC26DEC1600PE", "security_id": "9002"},
+        ]
+        mock_broker.get_trade_list.return_value = [
+            {"order_id": "B_ORD1", "action": "BUY", "symbol": "SBIN26DEC800CE", "security_id": "9001", "price": 20.0, "qty": 750, "time": "09:20:05"},
+            {"order_id": "B_ORD2", "action": "BUY", "symbol": "HDFC26DEC1600PE", "security_id": "9002", "price": 30.0, "qty": 300, "time": "09:22:00"},
+            {"order_id": "B_SELL2", "action": "SELL", "symbol": "HDFC26DEC1600PE", "security_id": "9002", "price": 35.0, "qty": 300, "time": "09:40:10"},
+        ]
+        mock_broker.get_positions.return_value = [
+            {"symbol": "SBIN26DEC800CE", "security_id": "9001", "net_qty": 750, "ltp": 24.0, "pnl": 3100.0},
+            {"symbol": "HDFC26DEC1600PE", "security_id": "9002", "net_qty": 0, "realized_pnl": 1480.0},
+        ]
+
+        with mock.patch.object(dashboard, "_get_live_broker", return_value=mock_broker):
+            trades = dashboard.load_trades(today_str)
+            html = dashboard.render(today_str)
+
+        symbols = [t["symbol"] for t in trades]
+        self.assertNotIn("GHOST_LOCAL", symbols)
+        self.assertEqual(len(trades), 2)
+
+        sbin = next(t for t in trades if "SBIN" in t["symbol"])
+        hdfc = next(t for t in trades if "HDFC" in t["symbol"])
+        self.assertEqual(sbin["status"], "OPEN")
+        self.assertEqual(sbin["pnl"], 3100.0)   # explicit broker P&L
+        self.assertEqual(hdfc["status"], "EXIT_EXTERNAL")
+        self.assertEqual(hdfc["exit_order_id"], "B_SELL2")
+        self.assertEqual(hdfc["pnl"], 1480.0)   # explicit broker realized P&L
+        self.assertIn("₹4,580", html)           # total day P&L from broker = 3100 + 1480
 
 
 if __name__ == "__main__":

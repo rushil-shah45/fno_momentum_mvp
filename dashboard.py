@@ -45,6 +45,7 @@ _CLIENTS_LOCK = threading.Lock()
 _WATCHER_STARTED = False
 _SYNC_LOCK = threading.Lock()
 _LAST_BROKER_SYNC: dict[str, float] = {}
+_BROKER_TRADES_CACHE: dict[str, list[dict]] = {}
 _BROKER_CACHE = None
 
 
@@ -375,9 +376,396 @@ def sync_trades_with_broker(day: str, trades: list[dict], broker=None, force: bo
     return trades
 
 
+def _fmt_broker_time(raw_tm: str) -> str:
+    s = str(raw_tm or "").strip()
+    if not s:
+        return ""
+    m = re.search(r"(\d{2}:\d{2}:\d{2})", s)
+    return m.group(1) if m else s
+
+
+def _parse_option_fields(raw_sym: str, item: dict) -> tuple[str, str, str, str]:
+    """Extract (base_symbol, option_type, direction, strike) from broker item/symbol."""
+    opt = str(item.get("option_type") or item.get("right") or "").upper()
+    if opt in ("CALL", "CE"):
+        opt = "CE"
+    elif opt in ("PUT", "PE"):
+        opt = "PE"
+    elif raw_sym.upper().endswith("CE"):
+        opt = "CE"
+    elif raw_sym.upper().endswith("PE"):
+        opt = "PE"
+    direction = "CALL" if opt == "CE" else "PUT" if opt == "PE" else ""
+    strike = str(item.get("strike_price") or item.get("strike") or "")
+    if not strike and opt:
+        m = re.search(r"(\d+(?:\.\d+)?)\s*(?:CE|PE)$", raw_sym.upper())
+        if m:
+            strike = m.group(1)
+    m_base = re.match(r"^([A-Z0-9&-]+?)(?:\d{2}[A-Z]{3}|\d{4,}|$)", raw_sym.upper())
+    base = m_base.group(1) if m_base else raw_sym
+    return base, opt, direction, strike
+
+
+def _extract_broker_pnl(pos: dict | None) -> float | None:
+    """Return explicit P&L reported by the broker position dict, or None if unavailable."""
+    if not isinstance(pos, dict):
+        return None
+    for key in ("pnl", "mtm", "m2m", "profit_loss", "net_pnl", "total_pnl"):
+        val = pos.get(key)
+        if val is not None and val != "":
+            try:
+                return float(val)
+            except (ValueError, TypeError):
+                pass
+    realized = None
+    unrealized = None
+    for key in ("realized_pnl", "realised_pnl", "booked_pnl"):
+        val = pos.get(key)
+        if val is not None and val != "":
+            try:
+                realized = float(val)
+                break
+            except (ValueError, TypeError):
+                pass
+    for key in ("unrealized_pnl", "unrealised_pnl", "unbooked_pnl"):
+        val = pos.get(key)
+        if val is not None and val != "":
+            try:
+                unrealized = float(val)
+                break
+            except (ValueError, TypeError):
+                pass
+    if realized is not None or unrealized is not None:
+        return (realized or 0.0) + (unrealized or 0.0)
+    return None
+
+
+def _item_ids(item: dict) -> tuple[str, str]:
+    sec_id = str(item.get("security_id") or item.get("securityId") or item.get("scrip_code") or "").strip()
+    sym = str(item.get("symbol") or item.get("trading_symbol") or item.get("tradingSymbol") or item.get("stock_code") or "").strip()
+    return sec_id, sym
+
+
+def fetch_broker_trades(day: str, broker=None, local_rows: list[dict] | None = None,
+                        force: bool = False) -> list[dict]:
+    """Build today's trade list directly from the broker's orders, trades, and positions."""
+    today_str = datetime.now(IST).strftime("%Y-%m-%d")
+    if day != today_str:
+        return []
+
+    now = time.time()
+    if broker is None and not force and day in _BROKER_TRADES_CACHE and (now - _LAST_BROKER_SYNC.get(day, 0.0)) < BROKER_SYNC_INTERVAL:
+        return [dict(t) for t in _BROKER_TRADES_CACHE[day]]
+
+    with _SYNC_LOCK:
+        now = time.time()
+        if broker is None and not force and day in _BROKER_TRADES_CACHE and (now - _LAST_BROKER_SYNC.get(day, 0.0)) < BROKER_SYNC_INTERVAL:
+            return [dict(t) for t in _BROKER_TRADES_CACHE[day]]
+        b = broker or _get_live_broker()
+        if b is None:
+            return []
+        _LAST_BROKER_SYNC[day] = now
+
+        broker_orders: list[dict] = []
+        broker_trades: list[dict] = []
+        broker_positions: list[dict] = []
+        try:
+            if hasattr(b, "get_order_list"):
+                res = b.get_order_list(day)
+                if isinstance(res, list):
+                    broker_orders = [o for o in res if isinstance(o, dict)]
+        except Exception:
+            pass
+        try:
+            if hasattr(b, "get_trade_list"):
+                res = b.get_trade_list(day)
+                if isinstance(res, list):
+                    broker_trades = [t for t in res if isinstance(t, dict)]
+        except Exception:
+            pass
+        try:
+            if hasattr(b, "get_positions"):
+                res = b.get_positions()
+                if isinstance(res, list):
+                    broker_positions = [p for p in res if isinstance(p, dict)]
+        except Exception:
+            pass
+
+        # Group broker items by contract/symbol so orders, trades, and positions merge cleanly
+        groups: dict[str, dict] = {}
+
+        def _find_group_key(sec_id: str, sym: str) -> str:
+            for k, g in groups.items():
+                if sec_id and g["sec_id"] and sec_id == g["sec_id"]:
+                    return k
+                if sym and g["sym"] and (sym == g["sym"] or sym in g["sym"] or g["sym"] in sym):
+                    if not sec_id or not g["sec_id"] or sec_id == g["sec_id"]:
+                        return k
+            key = sec_id or sym or f"unknown_{len(groups)}"
+            groups[key] = {"sec_id": sec_id, "sym": sym, "orders": [], "trades": [], "pos": None, "raw": {}}
+            return key
+
+        for t in broker_trades:
+            sec_id, sym = _item_ids(t)
+            if not sec_id and not sym:
+                continue
+            k = _find_group_key(sec_id, sym)
+            if sym and len(sym) > len(groups[k]["sym"]):
+                groups[k]["sym"] = sym
+            if sec_id and not groups[k]["sec_id"]:
+                groups[k]["sec_id"] = sec_id
+            groups[k]["trades"].append(t)
+
+        for o in broker_orders:
+            sec_id, sym = _item_ids(o)
+            if not sec_id and not sym:
+                continue
+            k = _find_group_key(sec_id, sym)
+            if sym and len(sym) > len(groups[k]["sym"]):
+                groups[k]["sym"] = sym
+            if sec_id and not groups[k]["sec_id"]:
+                groups[k]["sec_id"] = sec_id
+            groups[k]["orders"].append(o)
+
+        for p in broker_positions:
+            sec_id, sym = _item_ids(p)
+            if not sec_id and not sym:
+                continue
+            k = _find_group_key(sec_id, sym)
+            if sym and len(sym) > len(groups[k]["sym"]):
+                groups[k]["sym"] = sym
+            if sec_id and not groups[k]["sec_id"]:
+                groups[k]["sec_id"] = sec_id
+            groups[k]["pos"] = p
+
+        # Optional strategy metadata lookup from local_rows (ONLY to enrich broker trades with stop/trailing info)
+        local_by_oid: dict[str, dict] = {}
+        local_by_sym: dict[str, dict] = {}
+        for lr in (local_rows or []):
+            if lr.get("order_id"):
+                local_by_oid[str(lr["order_id"])] = lr
+            if lr.get("exit_order_id"):
+                local_by_oid[str(lr["exit_order_id"])] = lr
+            if lr.get("symbol"):
+                local_by_sym[str(lr["symbol"])] = lr
+
+        # Fetch quotes for open positions missing LTP
+        open_sids_needing_quote = []
+        for g in groups.values():
+            p = g["pos"]
+            if p is not None:
+                nq = float(p.get("net_qty") or p.get("netQty") or p.get("net_quantity") or p.get("quantity") or p.get("qty") or 0.0)
+                ltp_val = float(p.get("ltp") or p.get("last_price") or p.get("current_price") or p.get("market_price") or 0.0)
+                if nq > 0 and ltp_val <= 0 and g["sec_id"]:
+                    open_sids_needing_quote.append(g["sec_id"])
+        quotes_map: dict[str, dict] = {}
+        if open_sids_needing_quote and hasattr(b, "quotes"):
+            try:
+                qres = b.quotes(open_sids_needing_quote)
+                if isinstance(qres, dict):
+                    quotes_map = qres
+            except Exception:
+                pass
+
+        result: list[dict] = []
+        for g in groups.values():
+            raw_sym = g["sym"]
+            sec_id = g["sec_id"]
+            b_orders = g["orders"]
+            b_trades = g["trades"]
+            pos = g["pos"]
+
+            buy_trades = [t for t in b_trades if str(t.get("action") or t.get("txn_type") or t.get("transaction_type") or t.get("side") or "").upper() in ("BUY", "B")]
+            sell_trades = [t for t in b_trades if str(t.get("action") or t.get("txn_type") or t.get("transaction_type") or t.get("side") or "").upper() in ("SELL", "S")]
+            buy_orders = [o for o in b_orders if str(o.get("action") or o.get("txn_type") or o.get("transaction_type") or o.get("side") or "").upper() in ("BUY", "B")]
+            sell_orders = [o for o in b_orders if str(o.get("action") or o.get("txn_type") or o.get("transaction_type") or o.get("side") or "").upper() in ("SELL", "S")]
+
+            # Order IDs
+            order_id = ""
+            if buy_trades:
+                order_id = str(buy_trades[-1].get("order_id") or "").strip()
+            elif buy_orders:
+                order_id = str(buy_orders[-1].get("order_id") or buy_orders[-1].get("order_reference") or "").strip()
+
+            exit_order_id = ""
+            if sell_trades:
+                exit_order_id = str(sell_trades[-1].get("order_id") or "").strip()
+            else:
+                active_sell_orders = [
+                    o for o in sell_orders
+                    if str(o.get("status") or o.get("order_status") or "").upper() not in ("REJECTED", "CANCELLED")
+                ]
+                if active_sell_orders:
+                    exit_order_id = str(active_sell_orders[-1].get("order_id") or active_sell_orders[-1].get("order_reference") or "").strip()
+
+            # Match optional local metadata ONLY for strategy fields
+            lr = local_by_oid.get(order_id) or local_by_oid.get(exit_order_id)
+            if lr is None:
+                for lsym, lrow in local_by_sym.items():
+                    if lsym and raw_sym and (lsym in raw_sym or raw_sym in lsym):
+                        lr = lrow
+                        break
+
+            sample_item = pos or (b_trades[0] if b_trades else (b_orders[0] if b_orders else {}))
+            base_sym, opt_type, direction, strike = _parse_option_fields(raw_sym, sample_item)
+            sym_display = (lr.get("symbol") if lr else None) or raw_sym or base_sym
+            opt_type = (lr.get("option") if lr else None) or opt_type
+            direction = (lr.get("direction") if lr else None) or direction
+            strike = (lr.get("strike") if lr else None) or strike or "0"
+            expiry = (lr.get("expiry") if lr else None) or str(sample_item.get("expiry_date") or sample_item.get("expiry") or "")
+            lots = (lr.get("lots") if lr else None) or str(sample_item.get("lots") or 1)
+
+            # Entry price & quantity
+            buy_qty = sum(int(float(t.get("qty") or 0)) for t in buy_trades)
+            buy_val = sum(float(t.get("price") or 0.0) * int(float(t.get("qty") or 0)) for t in buy_trades)
+            if buy_qty > 0 and buy_val > 0:
+                entry = round(buy_val / buy_qty, 2)
+                qty = buy_qty
+            else:
+                entry = float(buy_trades[-1].get("price") or 0.0) if buy_trades else 0.0
+                qty = buy_qty
+                if buy_orders:
+                    o = buy_orders[-1]
+                    if entry <= 0:
+                        entry = float(o.get("average_price") or o.get("price") or 0.0)
+                    if qty <= 0:
+                        qty = int(float(o.get("quantity") or o.get("qty") or o.get("filled_qty") or 0))
+                if pos is not None:
+                    if entry <= 0:
+                        entry = float(pos.get("buy_avg") or pos.get("buy_price") or pos.get("average_price") or pos.get("avg_price") or 0.0)
+                    if qty <= 0:
+                        qty = abs(int(float(pos.get("buy_qty") or pos.get("net_qty") or pos.get("netQty") or pos.get("quantity") or pos.get("qty") or 0)))
+                if qty <= 0 and lr:
+                    qty = int(float(lr.get("qty") or 0))
+                if entry <= 0 and lr:
+                    entry = float(lr.get("entry") or 0.0)
+
+            entry_time = ""
+            if buy_trades:
+                entry_time = _fmt_broker_time(buy_trades[0].get("time") or "")
+            elif buy_orders:
+                entry_time = _fmt_broker_time(buy_orders[0].get("order_time") or buy_orders[0].get("created_at") or buy_orders[0].get("timestamp") or "")
+            if not entry_time and lr:
+                entry_time = str(lr.get("entry_time") or "")
+
+            net_qty = 0.0
+            if pos is not None:
+                net_qty = float(pos.get("net_qty") or pos.get("netQty") or pos.get("net_quantity") or pos.get("quantity") or pos.get("qty") or 0.0)
+
+            # Determine status, ltp/exit_or_last, exit_time
+            exit_time = ""
+            if pos is not None and net_qty > 0:
+                status = "OPEN"
+                ltp = float(pos.get("ltp") or pos.get("last_price") or pos.get("current_price") or pos.get("market_price") or 0.0)
+                if ltp <= 0 and sec_id in quotes_map:
+                    ltp = float(quotes_map[sec_id].get("last_price") or 0.0)
+                if ltp <= 0:
+                    ltp = entry
+                exit_or_last = ltp
+            elif sell_trades or exit_order_id or (pos is not None and net_qty == 0 and entry > 0):
+                sell_qty = sum(int(float(t.get("qty") or 0)) for t in sell_trades)
+                sell_val = sum(float(t.get("price") or 0.0) * int(float(t.get("qty") or 0)) for t in sell_trades)
+                if sell_qty > 0 and sell_val > 0:
+                    exit_px = round(sell_val / sell_qty, 2)
+                else:
+                    exit_px = float(sell_trades[-1].get("price") or 0.0) if sell_trades else 0.0
+                    active_sells = [
+                        o for o in sell_orders
+                        if str(o.get("status") or o.get("order_status") or "").upper() not in ("REJECTED", "CANCELLED")
+                    ]
+                    if exit_px <= 0 and active_sells:
+                        exit_px = float(active_sells[-1].get("average_price") or active_sells[-1].get("price") or 0.0)
+                    if exit_px <= 0 and pos is not None:
+                        exit_px = float(pos.get("sell_avg") or pos.get("sell_price") or pos.get("ltp") or pos.get("last_price") or 0.0)
+                    if exit_px <= 0:
+                        exit_px = entry
+                ltp = exit_px
+                exit_or_last = exit_px
+                if sell_trades:
+                    exit_time = _fmt_broker_time(sell_trades[-1].get("time") or "")
+                elif sell_orders:
+                    exit_time = _fmt_broker_time(sell_orders[-1].get("order_time") or sell_orders[-1].get("created_at") or sell_orders[-1].get("timestamp") or "")
+                if not exit_time and lr:
+                    exit_time = str(lr.get("exit_time") or "")
+                if lr and lr.get("status") in ("EXIT_STOP", "EXIT_FORCED", "EXIT_DAILY_LOSS"):
+                    status = str(lr["status"])
+                else:
+                    status = "EXIT_EXTERNAL"
+            else:
+                ord_st = ""
+                if buy_orders:
+                    ord_st = str(buy_orders[-1].get("status") or buy_orders[-1].get("order_status") or "").upper()
+                if ord_st in ("REJECTED", "CANCELLED"):
+                    status = f"ORDER_{ord_st}"
+                elif buy_trades or ord_st in ("COMPLETE", "EXECUTED", "TRADED", "FILLED"):
+                    status = (lr.get("status") if lr and lr.get("status") not in ("OPEN", "PENDING") else None) or "EXIT_EXTERNAL"
+                else:
+                    status = "PENDING"
+                ltp = entry
+                exit_or_last = entry
+
+            init_stop = float(lr.get("initial_stop") or 0.0) if lr else 0.0
+            stop_now = float(lr.get("stop_now") or init_stop) if lr else init_stop
+            trail_sl = float(lr.get("trail_sl") or stop_now) if lr else stop_now
+            trailing = lr.get("trailing", False) if lr else False
+
+            # Broker P&L (prefer explicit broker P&L from position, fallback to trade math)
+            broker_pnl = _extract_broker_pnl(pos)
+            if broker_pnl is not None:
+                pnl = round(broker_pnl, 2)
+            elif status in ("PENDING", "ORDER_REJECTED", "ORDER_CANCELLED"):
+                pnl = 0.0
+            else:
+                eff_qty = int(net_qty) if (status == "OPEN" and net_qty > 0) else qty
+                pnl = round((ltp - entry) * eff_qty, 2)
+
+            risk = abs(entry - init_stop) if init_stop > 0 and abs(entry - init_stop) > 0 else 1.0
+            diff = round(ltp - entry, 2)
+            diff_pct = round((diff / entry * 100) if entry else 0.0, 2)
+            r_mult = round((ltp - entry) / risk, 2) if init_stop > 0 else 0.0
+
+            result.append({
+                "symbol": sym_display,
+                "direction": direction,
+                "option": opt_type,
+                "strike": strike,
+                "expiry": expiry,
+                "lots": lots,
+                "qty": str(qty),
+                "capital_used": round(entry * qty, 2),
+                "entry_time": entry_time,
+                "entry": entry,
+                "initial_stop": init_stop,
+                "stop_now": stop_now,
+                "trail_sl": trail_sl,
+                "exit_time": exit_time,
+                "exit_or_last": exit_or_last,
+                "ltp": ltp,
+                "price_change": diff,
+                "price_change_pct": diff_pct,
+                "pnl": pnl,
+                "r_multiple": r_mult,
+                "trailing": trailing,
+                "status": status,
+                "mode": "live",
+                "order_id": order_id,
+                "exit_order_id": exit_order_id,
+            })
+
+        _BROKER_TRADES_CACHE[day] = [dict(t) for t in result]
+        return result
+
+
 def load_trades(day: str, sync_broker: bool = True) -> list[dict]:
-    trades = []
     rows = _read_rows(DATA / day / "trades.csv")
+    today_str = datetime.now(IST).strftime("%Y-%m-%d")
+
+    if sync_broker and day == today_str:
+        b = _get_live_broker()
+        if b is not None:
+            return fetch_broker_trades(day, broker=b, local_rows=rows)
+
+    trades = []
     if not rows:
         return []
 
@@ -922,16 +1310,18 @@ def _trade_watcher():
 
             for d in days_to_check:
                 trades_file = DATA / d / "trades.csv"
+                force_periodic = (d in client_days) and (now - last_broadcast_ts.get(d, 0.0) >= 1.5)
+                mtime = None
                 if trades_file.exists():
                     try:
                         mtime = trades_file.stat().st_mtime
-                        force_periodic = (d in client_days) and (now - last_broadcast_ts.get(d, 0.0) >= 1.5)
-                        if mtime != last_mtimes.get(d, 0.0) or force_periodic:
-                            last_mtimes[d] = mtime
-                            broadcast_trade_update(d)
-                            last_broadcast_ts[d] = now
                     except Exception:
-                        pass
+                        mtime = None
+                if (mtime is not None and mtime != last_mtimes.get(d, 0.0)) or force_periodic:
+                    if mtime is not None:
+                        last_mtimes[d] = mtime
+                    broadcast_trade_update(d)
+                    last_broadcast_ts[d] = now
         except Exception:
             pass
 
