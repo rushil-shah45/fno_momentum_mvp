@@ -18,6 +18,7 @@ import os
 import re
 import socket
 import struct
+import tempfile
 import threading
 import time
 from datetime import date, datetime
@@ -207,13 +208,20 @@ def _write_trades_csv(day: str, trades: list[dict]) -> None:
         if extra not in fieldnames and any(extra in t for t in trades):
             fieldnames.append(extra)
 
-    tmp = path.with_suffix(".csv.tmp")
-    with tmp.open("w", newline="", encoding="utf-8") as fh:
-        writer = csv.DictWriter(fh, fieldnames=fieldnames, extrasaction="ignore")
-        writer.writeheader()
-        for t in trades:
-            writer.writerow({k: t.get(k, "") for k in fieldnames})
-    os.replace(tmp, path)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", newline="", encoding="utf-8") as fh:
+            writer = csv.DictWriter(fh, fieldnames=fieldnames, extrasaction="ignore")
+            writer.writeheader()
+            for t in trades:
+                writer.writerow({k: t.get(k, "") for k in fieldnames})
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def sync_trades_with_broker(day: str, trades: list[dict], broker=None, force: bool = False) -> list[dict]:

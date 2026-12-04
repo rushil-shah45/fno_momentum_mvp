@@ -195,6 +195,22 @@ class LiveTradeSessionTests(unittest.TestCase):
                 self.assertIn("EXIT_STOP", content)
                 self.assertIn("RELIANCE", content)
 
+    def test_concurrent_write_csv_no_race(self):
+        import concurrent.futures
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "trades.csv"
+            rows = [{"symbol": "DLF", "status": "OPEN", "pnl": "0"}]
+
+            def worker(_i):
+                for _ in range(25):
+                    run.write_csv(target, rows)
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+                list(pool.map(worker, range(8)))
+
+            self.assertTrue(target.exists())
+            self.assertEqual(list(Path(tmp).glob("*.tmp")), [])
+
 
 if __name__ == "__main__":
     unittest.main()

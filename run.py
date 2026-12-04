@@ -16,6 +16,7 @@ import csv
 import dataclasses
 import logging
 import os
+import tempfile
 import threading
 import time
 from datetime import datetime
@@ -56,15 +57,20 @@ def today() -> str:
 
 
 def write_csv(path: Path, rows: list[dict]) -> None:
-    """Write via a temp file + rename, so the dashboard never reads a half-written CSV."""
+    """Write via a unique temp file + atomic rename, so readers never see a half-written CSV."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    with tmp.open("w", newline="", encoding="utf-8") as fh:
-        if rows:
-            writer = csv.DictWriter(fh, fieldnames=list(rows[0].keys()))
-            writer.writeheader()
-            writer.writerows(rows)
-    os.replace(tmp, path)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", newline="", encoding="utf-8") as fh:
+            if rows:
+                writer = csv.DictWriter(fh, fieldnames=list(rows[0].keys()))
+                writer.writeheader()
+                writer.writerows(rows)
+        os.replace(tmp, path)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 # --------------------------------------------------------------------- universe
@@ -791,15 +797,16 @@ class LiveTradeSession:
         return None
 
     def _persist(self) -> None:
-        # Deduplicate positions by symbol before writing
-        seen = set()
-        deduped = []
-        for p in self.positions:
-            if p.symbol not in seen:
-                seen.add(p.symbol)
-                deduped.append(p)
-        self.positions = deduped
-        write_csv(DATA / today() / "trades.csv", [trade_row(p) for p in self.positions])
+        with self.lock:
+            # Deduplicate positions by symbol before writing
+            seen = set()
+            deduped = []
+            for p in self.positions:
+                if p.symbol not in seen:
+                    seen.add(p.symbol)
+                    deduped.append(p)
+            self.positions = deduped
+            write_csv(DATA / today() / "trades.csv", [trade_row(p) for p in self.positions])
         try:
             import dashboard
             dashboard.broadcast_trade_update(today())
