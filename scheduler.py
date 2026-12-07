@@ -203,13 +203,6 @@ def run_forever() -> None:
         if "401" in str(err) or "unauth" in str(err).lower():
             log.error("Authentication returned 401 Unauthorized for %s. Check .env or run `python run.py login`.", bname)
 
-    if cfg.dashboard_enabled:
-        try:
-            import dashboard
-            dashboard.start_in_background(port=cfg.dashboard_port)
-            log.info("Dashboard: http://127.0.0.1:%d", cfg.dashboard_port)
-        except OSError as err:                   # e.g. port already in use
-            log.warning("Dashboard not started (%s). Change DASHBOARD_PORT in .env.", err)
     finished: date | None = None
     try:
         while True:

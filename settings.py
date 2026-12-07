@@ -49,8 +49,6 @@ class Settings:
     force_exit: time = time(15, 0)
     top_n: int = 5
     enforce_risk_limit: bool = True
-    dashboard_enabled: bool = True   # daemon also serves the dashboard
-    dashboard_port: int = 8501
 
     # Strategy constants (see README for the reasoning behind each one)
     tolerance: float = 0.05         # "Open = Low" allows one NSE tick of slack
@@ -81,6 +79,4 @@ def load_settings() -> Settings:
         force_exit=time(int(hh), int(mm)),
         top_n=int(env.get("TOP_N", 5)),
         enforce_risk_limit=env.get("ENFORCE_RISK_LIMIT", "true").lower() == "true",
-        dashboard_enabled=env.get("DASHBOARD", "true").lower() == "true",
-        dashboard_port=int(env.get("DASHBOARD_PORT", 8501)),
     )

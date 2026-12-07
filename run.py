@@ -6,7 +6,6 @@
     python run.py trade             # after 09:20: paper-trade the movers' ATM options
     python run.py trade --watch     # same, 10s status check and 30s signal refresh until force exit
     python run.py daemon            # run ONCE; does all of the above every trading day (08:55 login)
-    python run.py dashboard         # web dashboard at http://127.0.0.1:8501
 """
 
 from __future__ import annotations
@@ -347,8 +346,66 @@ def is_script_traded_today(symbol: str, contract: Contract | None = None,
 _PENDING_ORDER_STATUSES = {
     "PENDING", "OPEN", "ORDERED", "REQUESTED", "TRANSIT", "TRIGGER PENDING",
     "OPEN PENDING", "VALIDATION PENDING", "MODIFY PENDING", "MODIFY VALIDATION PENDING",
-    "AFTER_MARKET_ORDER_REQ_RECEIVED", "PLACED",
+    "AFTER_MARKET_ORDER_REQ_RECEIVED", "PLACED", "QUEUED",
+    "PART EXECUTED", "PARTIALLY EXECUTED", "PARTIAL", "FREEZE", "FROZEN",
 }
+_EXECUTED_ORDER_STATUSES = {"COMPLETE", "EXECUTED", "TRADED", "FILLED"}
+_FAILED_ORDER_STATUSES = {"REJECTED", "CANCELLED", "CANCELED", "EXPIRED", "FAILED"}
+
+
+def _normalize_option_right(val: str) -> str:
+    v = str(val or "").strip().upper()
+    if v in ("CE", "CALL"):
+        return "CE"
+    if v in ("PE", "PUT"):
+        return "PE"
+    return v
+
+
+def _matches_symbol_or_contract(item: dict, sym: str, contract: Contract | None) -> bool:
+    """Return True if a broker order/trade/position dict matches the given symbol or contract."""
+    o_sym = str(
+        item.get("symbol") or item.get("trading_symbol") or item.get("tradingSymbol")
+        or item.get("stock_code") or item.get("stock_name") or ""
+    ).strip()
+    o_sec = str(
+        item.get("security_id") or item.get("securityId") or item.get("scrip_code")
+        or item.get("token") or ""
+    ).strip()
+
+    sym_match = False
+    if sym and o_sym and (sym in o_sym or o_sym in sym):
+        sym_match = True
+    elif sym and o_sec and sym in o_sec:
+        sym_match = True
+    elif contract and o_sec and (contract.security_id in o_sec or o_sec in contract.security_id):
+        sym_match = True
+    elif contract and o_sym and ":" in contract.security_id:
+        parts = contract.security_id.split(":")
+        c_token = parts[0].strip()
+        c_stock = parts[1].strip() if len(parts) >= 2 else ""
+        if c_stock and (o_sym.upper() == c_stock.upper() or c_stock.upper() in o_sym.upper()):
+            sym_match = True
+        elif c_token and o_sec and o_sec == c_token:
+            sym_match = True
+
+    if not sym_match:
+        return False
+
+    if contract is not None:
+        item_strike = item.get("strike_price") or item.get("strikePrice") or item.get("strike")
+        if item_strike not in (None, ""):
+            try:
+                if abs(float(item_strike) - float(contract.strike)) > 1e-6:
+                    return False
+            except (TypeError, ValueError):
+                pass
+        item_right = item.get("right") or item.get("option_type") or item.get("optionType")
+        if item_right not in (None, ""):
+            if _normalize_option_right(str(item_right)) != _normalize_option_right(contract.option_type):
+                return False
+
+    return True
 
 
 def _find_broker_position(broker_positions, sym: str, contract: Contract | None) -> tuple[dict | None, float]:
@@ -358,109 +415,111 @@ def _find_broker_position(broker_positions, sym: str, contract: Contract | None)
     for bp in broker_positions:
         if not isinstance(bp, dict):
             continue
-        sec_id = str(bp.get("security_id") or bp.get("securityId") or "")
-        b_sym = str(bp.get("symbol") or bp.get("trading_symbol") or bp.get("tradingSymbol") or bp.get("stock_code") or "")
-        if (sym and b_sym and (sym in b_sym or b_sym in sym)) or (
-            contract and sec_id and (contract.security_id in sec_id or sec_id in contract.security_id)
-        ):
-            net_qty = float(
-                bp.get("net_qty") or bp.get("netQty") or bp.get("net_quantity")
-                or bp.get("quantity") or bp.get("qty") or 0.0
+        if _matches_symbol_or_contract(bp, sym, contract):
+            raw_qty = (
+                bp.get("net_qty") if bp.get("net_qty") not in (None, "") else
+                bp.get("netQty") if bp.get("netQty") not in (None, "") else
+                bp.get("net_quantity") if bp.get("net_quantity") not in (None, "") else
+                bp.get("quantity") if bp.get("quantity") not in (None, "") else
+                bp.get("qty")
             )
+            try:
+                net_qty = float(raw_qty or 0.0)
+            except (TypeError, ValueError):
+                net_qty = 0.0
             return bp, net_qty
     return None, 0.0
 
 
-def _sync_live_activation(broker, pos: Position, sym: str, contract: Contract, prefix: str = "") -> None:
-    """After placing a live order, check broker trades, orders, and positions.
-    Only mark pos.status as 'OPEN' if the broker confirms an open position (net_qty > 0);
-    otherwise mark it 'PENDING' (or close it if rejected/cancelled).
+def _sync_live_activation(broker, pos: Position, sym: str, contract: Contract, prefix: str = "",
+                          max_wait_polls: int = 3, poll_interval: float = 1.0) -> None:
+    """After placing a live BUY order, wait and check broker trades, orders, and positions.
+    Only mark pos.status as 'OPEN' if the broker confirms an open position (net_qty > 0)
+    or (when position book is unavailable) an executed trade/order. Otherwise keep it 'PENDING'
+    (or close it if rejected/cancelled/expired).
     """
-    time.sleep(1)
+    pos.status = "PENDING"
     order_id = pos.order_id
     ord_status = ""
+    matched_trade = None
 
-    try:
-        trades = broker.get_trade_list(today())
-        if isinstance(trades, list):
-            matched_trade = None
-            for t in trades:
-                if not isinstance(t, dict):
-                    continue
-                t_oid = str(t.get("order_id") or "")
-                t_sec = str(t.get("security_id") or "")
-                t_sym = str(t.get("symbol") or "")
-                if order_id and t_oid == order_id:
-                    matched_trade = t
-                    break
-                if t.get("action", "").upper() == "BUY" and (
-                    sym in t_sym or t_sec in contract.security_id or t_sym in contract.security_id
-                ):
-                    matched_trade = t
-                    break
-            if matched_trade:
-                exec_px = float(matched_trade.get("price") or 0.0)
-                if exec_px > 0:
-                    pos.entry = exec_px
-                    pos.executed_entry = exec_px
-                    pos.risk = abs(pos.entry - pos.initial_stop)
-                    print(f"{prefix}[LIVE TRADE CONFIRMED] {sym} filled at Rs {exec_px:.2f} "
-                          f"(Trade ID: {matched_trade.get('trade_id', order_id)})")
-    except Exception as e:
-        print(f"{prefix}[LIVE TRADE LIST] Could not verify broker trade list for {sym}: {e}")
+    for attempt in range(max(1, max_wait_polls)):
+        time.sleep(poll_interval)
+        matched_trade = None
+        ord_status = ""
 
-    try:
-        orders = broker.get_order_list(today())
-        if isinstance(orders, list):
-            matched_order = next(
-                (o for o in orders if isinstance(o, dict) and str(o.get("order_id") or o.get("order_reference") or "") == order_id),
-                None,
-            )
-            if matched_order:
-                ord_status = str(matched_order.get("status") or matched_order.get("order_status") or "").upper()
-                avg_px = float(matched_order.get("average_price") or matched_order.get("price") or 0.0)
-                if avg_px > 0 and pos.executed_entry is None:
-                    pos.entry = avg_px
-                    pos.executed_entry = avg_px
-                    pos.risk = abs(pos.entry - pos.initial_stop)
-                if ord_status in ("REJECTED", "CANCELLED"):
-                    pos.close(0.0, int(time.time()), f"ORDER_{ord_status}")
-                    print(f"{prefix}[LIVE ORDER {ord_status}] {sym} order {order_id} was {ord_status}.")
+        try:
+            trades = broker.get_trade_list(today())
+            if isinstance(trades, list):
+                for t in trades:
+                    if not isinstance(t, dict):
+                        continue
+                    t_oid = str(t.get("order_id") or "")
+                    if order_id and t_oid == order_id:
+                        matched_trade = t
+                        break
+                    if t.get("action", "").upper() == "BUY" and _matches_symbol_or_contract(t, sym, contract):
+                        matched_trade = t
+                        break
+                if matched_trade:
+                    exec_px = float(matched_trade.get("price") or 0.0)
+                    if exec_px > 0:
+                        pos.entry = exec_px
+                        pos.executed_entry = exec_px
+                        pos.risk = abs(pos.entry - pos.initial_stop)
+                        print(f"{prefix}[LIVE TRADE CONFIRMED] {sym} filled at Rs {exec_px:.2f} "
+                              f"(Trade ID: {matched_trade.get('trade_id', order_id)})")
+        except Exception as e:
+            print(f"{prefix}[LIVE TRADE LIST] Could not verify broker trade list for {sym}: {e}")
+
+        try:
+            orders = broker.get_order_list(today())
+            if isinstance(orders, list):
+                matched_order = next(
+                    (o for o in orders if isinstance(o, dict) and str(o.get("order_id") or o.get("order_reference") or "") == order_id),
+                    None,
+                )
+                if matched_order:
+                    ord_status = str(matched_order.get("status") or matched_order.get("order_status") or "").upper()
+                    avg_px = float(matched_order.get("average_price") or matched_order.get("price") or 0.0)
+                    if avg_px > 0 and pos.executed_entry is None:
+                        pos.entry = avg_px
+                        pos.executed_entry = avg_px
+                        pos.risk = abs(pos.entry - pos.initial_stop)
+                    if ord_status in _FAILED_ORDER_STATUSES:
+                        pos.close(0.0, int(time.time()), f"ORDER_{ord_status}")
+                        print(f"{prefix}[LIVE ORDER {ord_status}] {sym} order {order_id} was {ord_status}.")
+                        return
+                    print(f"{prefix}[LIVE ORDER STATUS] Order {order_id} on broker: {ord_status} (Avg Price: Rs {pos.entry:.2f})")
+        except Exception as e:
+            log.debug("Order list check failed for %s: %s", sym, e)
+
+        try:
+            broker_positions = broker.get_positions()
+            if isinstance(broker_positions, list):
+                b_match, net_qty = _find_broker_position(broker_positions, sym, contract)
+                if b_match is not None and net_qty > 0:
+                    pos.status = "OPEN"
+                    print(f"{prefix}[LIVE POSITION OPEN] {sym} confirmed open on broker (Qty: {int(net_qty)}, Entry: Rs {pos.entry:.2f})")
                     return
-                print(f"{prefix}[LIVE ORDER STATUS] Order {order_id} on broker: {ord_status} (Avg Price: Rs {pos.entry:.2f})")
-    except Exception as e:
-        log.debug("Order list check failed for %s: %s", sym, e)
-
-    try:
-        broker_positions = broker.get_positions()
-        if isinstance(broker_positions, list):
-            b_match, net_qty = _find_broker_position(broker_positions, sym, contract)
-            if b_match is not None and net_qty > 0:
-                pos.status = "OPEN"
-                print(f"{prefix}[LIVE POSITION OPEN] {sym} confirmed open on broker (Qty: {int(net_qty)}, Entry: Rs {pos.entry:.2f})")
-            else:
                 pos.status = "PENDING"
+                if attempt < max_wait_polls - 1 and (ord_status in _PENDING_ORDER_STATUSES or not ord_status):
+                    continue
                 print(f"{prefix}[LIVE ORDER PENDING] {sym} order {order_id} is pending (not yet an open position on broker).")
+                return
+        except Exception as e:
+            log.debug("Broker positions check failed for %s: %s", sym, e)
+
+        if ord_status in _EXECUTED_ORDER_STATUSES or matched_trade is not None:
+            pos.status = "OPEN"
             return
-    except Exception as e:
-        log.debug("Broker positions check failed for %s: %s", sym, e)
 
-    if ord_status in _PENDING_ORDER_STATUSES and pos.executed_entry is None:
-        pos.status = "PENDING"
+        if attempt < max_wait_polls - 1 and (ord_status in _PENDING_ORDER_STATUSES or not ord_status):
+            continue
+
+    pos.status = "PENDING"
+    if ord_status:
         print(f"{prefix}[LIVE ORDER PENDING] {sym} order {order_id} status is {ord_status} on broker.")
-
-
-def _matches_symbol_or_contract(item: dict, sym: str, contract: Contract | None) -> bool:
-    """Return True if a broker order/trade dict matches the given symbol or contract."""
-    o_sym = str(item.get("symbol") or item.get("trading_symbol") or item.get("tradingSymbol") or item.get("stock_code") or "")
-    o_sec = str(item.get("security_id") or item.get("securityId") or item.get("scrip_code") or "")
-    if sym and o_sym and (sym in o_sym or o_sym in sym):
-        return True
-    if sym and o_sec and sym in o_sec:
-        return True
-    if contract and o_sec and (contract.security_id in o_sec or o_sec in contract.security_id):
-        return True
-    return False
 
 
 def _find_sell_order_and_trade(sym: str, contract: Contract | None,
@@ -648,7 +707,7 @@ def simulate_once(cfg: Settings, broker, movers: list[dict], picks: dict,
 
                 # After taking trade, check broker trade list, order book, and open positions
                 _sync_live_activation(broker, pos, sym, contract)
-                if pos.status in ("ORDER_REJECTED", "ORDER_CANCELLED"):
+                if pos.status.startswith("ORDER_"):
                     skipped.append((sym, f"order {pos.status.lower()}"))
                     continue
             except Exception as e:
@@ -807,27 +866,120 @@ class LiveTradeSession:
                     deduped.append(p)
             self.positions = deduped
             write_csv(DATA / today() / "trades.csv", [trade_row(p) for p in self.positions])
-        try:
-            import dashboard
-            dashboard.broadcast_trade_update(today())
-        except Exception:
-            pass
 
-    def _execute_live_exit(self, pos: Position, price: float, label: str = "LIVE EXIT") -> None:
-        """Place a live SELL order on the broker and sync exit_order_id + executed exit price."""
+    def _has_pending_broker_order(self, broker_orders: list[dict], sym: str,
+                                  contract: Contract | None, order_id: str = "") -> tuple[bool, str]:
+        """Return (True, status) if broker_orders has a pending order for this symbol/contract/order_id."""
+        if not isinstance(broker_orders, list):
+            return False, ""
+        for o in broker_orders:
+            if not isinstance(o, dict):
+                continue
+            oid = str(o.get("order_id") or o.get("order_reference") or "").strip()
+            st = str(o.get("status") or o.get("order_status") or "").upper()
+            if st in _PENDING_ORDER_STATUSES:
+                if (order_id and oid == order_id) or _matches_symbol_or_contract(o, sym, contract):
+                    return True, st
+        return False, ""
+
+    def _confirm_exit_on_broker(self, pos: Position, price: float, ts: int,
+                                target_status: str, label: str = "LIVE EXIT",
+                                max_wait_polls: int = 3, poll_interval: float = 0.5) -> bool:
+        """Wait and check broker order/trade/position status before closing pos locally.
+        Returns True if exit is confirmed executed/closed on broker, False if still pending or failed.
+        """
+        exit_oid = pos.exit_order_id
+        for attempt in range(max(1, max_wait_polls)):
+            time.sleep(poll_interval)
+            exit_st = ""
+            matched_trade = None
+
+            if hasattr(self.broker, "get_order_list"):
+                try:
+                    orders = self.broker.get_order_list(today()) or []
+                    if isinstance(orders, list):
+                        matched_o = next(
+                            (o for o in orders if isinstance(o, dict) and str(o.get("order_id") or o.get("order_reference") or "") == exit_oid),
+                            None,
+                        )
+                        if matched_o:
+                            exit_st = str(matched_o.get("status") or matched_o.get("order_status") or "").upper()
+                            if exit_st in _FAILED_ORDER_STATUSES:
+                                print(f"\n[{label} {exit_st}] {pos.symbol} exit order {exit_oid} was {exit_st}. Keeping position OPEN.")
+                                pos.exit_order_id = ""
+                                if hasattr(pos, "_pending_exit_status"):
+                                    delattr(pos, "_pending_exit_status")
+                                return False
+                except Exception as e:
+                    log.debug("Exit order list check failed for %s: %s", pos.symbol, e)
+
+            if hasattr(self.broker, "get_trade_list"):
+                try:
+                    trades = self.broker.get_trade_list(today()) or []
+                    if isinstance(trades, list):
+                        matched_trade = next(
+                            (t for t in trades if isinstance(t, dict) and str(t.get("order_id") or "") == exit_oid),
+                            None,
+                        )
+                except Exception as e:
+                    log.debug("Exit trade list check failed for %s: %s", pos.symbol, e)
+
+            positions_fetched = False
+            net_qty = 0.0
+            if hasattr(self.broker, "get_positions"):
+                try:
+                    raw_pos = self.broker.get_positions()
+                    if isinstance(raw_pos, list):
+                        positions_fetched = True
+                        _, net_qty = _find_broker_position(raw_pos, pos.symbol, pos.contract)
+                except Exception as e:
+                    log.debug("Exit positions check failed for %s: %s", pos.symbol, e)
+
+            if exit_st in _PENDING_ORDER_STATUSES and (not positions_fetched or net_qty > 0) and matched_trade is None:
+                if attempt < max_wait_polls - 1:
+                    continue
+                print(f"\n[{label} PENDING] {pos.symbol} exit order {exit_oid} is still {exit_st} on broker. Waiting for fill.")
+                return False
+
+            if (positions_fetched and net_qty <= 0) or exit_st in _EXECUTED_ORDER_STATUSES or matched_trade is not None:
+                _sync_live_exit(self.broker, pos)
+                exit_px = pos.executed_exit if pos.executed_exit and pos.executed_exit > 0 else price
+                pos.close(exit_px, ts, target_status)
+                if hasattr(pos, "_pending_exit_status"):
+                    delattr(pos, "_pending_exit_status")
+                print(f"\n[{label}] {pos.symbol} closed on broker "
+                      f"(Order ID: {pos.exit_order_id}, Exit: Rs {pos.price_now:.2f})")
+                return True
+
+            if attempt < max_wait_polls - 1:
+                continue
+
+        # Fallback if broker APIs didn't return conclusive list data
+        _sync_live_exit(self.broker, pos)
+        exit_px = pos.executed_exit if pos.executed_exit and pos.executed_exit > 0 else price
+        pos.close(exit_px, ts, target_status)
+        if hasattr(pos, "_pending_exit_status"):
+            delattr(pos, "_pending_exit_status")
+        print(f"\n[{label}] {pos.symbol} closed on broker "
+              f"(Order ID: {pos.exit_order_id}, Exit: Rs {pos.price_now:.2f})")
+        return True
+
+    def _execute_live_exit(self, pos: Position, price: float, ts: int | None = None,
+                           target_status: str = "EXIT_STOP", label: str = "LIVE EXIT") -> None:
+        """Place a live SELL order on the broker, wait/verify broker status, and only then close pos."""
         if getattr(pos, "mode", "paper") != "live" or pos.exit_order_id:
             return
+        exit_ts = ts if ts is not None else int(time.time())
         try:
             exit_res = self.broker.place_order(pos.symbol, pos.contract, action="SELL",
                                                qty=pos.qty, price=price, order_type="MARKET")
-            pos.exit_order_id = str(exit_res.get("order_id") or "").strip()
-            if not pos.exit_order_id:
+            exit_oid = str(exit_res.get("order_id") or "").strip()
+            if not exit_oid or exit_oid == "None":
                 print(f"\n[{label} ERROR] Broker square-off failed: {exit_res.get('error') or exit_res.get('raw')}")
-            else:
-                time.sleep(0.5)
-                _sync_live_exit(self.broker, pos)
-                print(f"\n[{label}] {pos.symbol} closed on broker "
-                      f"(Order ID: {pos.exit_order_id}, Exit: Rs {pos.price_now:.2f})")
+                return
+            pos.exit_order_id = exit_oid
+            pos._pending_exit_status = target_status
+            self._confirm_exit_on_broker(pos, price, exit_ts, target_status, label=label)
         except Exception as e:
             print(f"\n[{label} ERROR] Failed to close {pos.symbol} on broker: {e}")
 
@@ -844,40 +996,59 @@ class LiveTradeSession:
                 return
 
             pos = self._get_position(sym)
-            if pos and pos.status == "OPEN":
+            is_live_pos = pos is not None and getattr(pos, "mode", "paper") == "live"
+            if pos and pos.status == "OPEN" and not pos.exit_order_id:
                 prev_stop = pos.stop
                 prev_trailing = pos.trailing
-                # Instant tick-level stop-loss check
-                closed = pos.on_tick(price, ts)
-                if closed:
-                    if getattr(pos, "mode", "paper") == "live":
-                        self._execute_live_exit(pos, price, label="LIVE STOP HIT")
+                if is_live_pos:
+                    pos.last_price = price
+                    if price <= pos.stop:
+                        self._execute_live_exit(pos, price, ts=ts, target_status="EXIT_STOP", label="LIVE STOP HIT")
+                        self._persist()
                     else:
-                        print(f"\n[WS STOP] {pos.symbol} stop loss hit at {price:.2f} (Stop: {pos.stop:.2f})")
-                    self._persist()
+                        if not prev_trailing and price >= pos.entry + 1.0:
+                            pos.trailing = True
+                            pos.stop = max(pos.stop, pos.entry + 1.0)
+                            print(f"\n[TRAILING SL ACTIVATED] {pos.symbol} LTP Rs {price:.2f} >= entry + 1.0 -> TSL active (Stop: Rs {pos.stop:.2f})")
+                            self._persist()
                 else:
-                    if not prev_trailing and pos.trailing:
-                        print(f"\n[TRAILING SL ACTIVATED] {pos.symbol} LTP Rs {price:.2f} >= entry + 1.0 -> TSL active (Stop: Rs {pos.stop:.2f})")
+                    # Instant tick-level stop-loss check (paper mode)
+                    closed = pos.on_tick(price, ts)
+                    if closed:
+                        print(f"\n[WS STOP] {pos.symbol} stop loss hit at {price:.2f} (Stop: {pos.stop:.2f})")
                         self._persist()
-                    elif pos.trailing and pos.stop != prev_stop:
-                        print(f"\n[TRAILING SL] {pos.symbol} trailing stop ratcheted to Rs {pos.stop:.2f}")
-                        self._persist()
+                    else:
+                        if not prev_trailing and pos.trailing:
+                            print(f"\n[TRAILING SL ACTIVATED] {pos.symbol} LTP Rs {price:.2f} >= entry + 1.0 -> TSL active (Stop: Rs {pos.stop:.2f})")
+                            self._persist()
+                        elif pos.trailing and pos.stop != prev_stop:
+                            print(f"\n[TRAILING SL] {pos.symbol} trailing stop ratcheted to Rs {pos.stop:.2f}")
+                            self._persist()
 
             # Aggregate tick into 5-minute candle
             completed_bar = self.aggregator.add_tick(sym, price, ts)
             if completed_bar:
-                if pos and pos.status == "OPEN":
+                if pos and pos.status == "OPEN" and not pos.exit_order_id:
                     prev_stop = pos.stop
-                    pos.on_bar(completed_bar)
-                    if pos.status != "OPEN":
-                        if getattr(pos, "mode", "paper") == "live" and not pos.exit_order_id:
-                            self._execute_live_exit(pos, pos.stop, label="LIVE BAR STOP")
-                    elif pos.status == "OPEN" and pos.trailing and pos.stop != prev_stop:
-                        print(f"\n[TRAILING SL] {pos.symbol} trailing stop ratcheted to Rs {pos.stop:.2f}")
+                    if is_live_pos:
+                        pos.last_price = completed_bar.close
+                        if completed_bar.low <= pos.stop:
+                            self._execute_live_exit(pos, pos.stop, ts=completed_bar.ts, target_status="EXIT_STOP", label="LIVE BAR STOP")
+                        elif not pos.trailing and completed_bar.close >= pos.entry + 1.0:
+                            pos.trailing = True
+                            pos.stop = max(pos.stop, pos.entry + 1.0)
+                            print(f"\n[TRAILING SL ACTIVATED] {pos.symbol} close Rs {completed_bar.close:.2f} >= entry + 1.0 -> TSL active (Stop: Rs {pos.stop:.2f})")
+                        elif pos.trailing and (completed_bar.low - 1.0) > pos.stop:
+                            pos.stop = completed_bar.low - 1.0
+                            print(f"\n[TRAILING SL] {pos.symbol} trailing stop ratcheted to Rs {pos.stop:.2f}")
+                    else:
+                        pos.on_bar(completed_bar)
+                        if pos.status == "OPEN" and pos.trailing and pos.stop != prev_stop:
+                            print(f"\n[TRAILING SL] {pos.symbol} trailing stop ratcheted to Rs {pos.stop:.2f}")
                     self._persist()
             else:
                 # In-progress candle: if trailing is active and candle low advances, ratchet stop
-                if pos and pos.status == "OPEN" and pos.trailing:
+                if pos and pos.status == "OPEN" and not pos.exit_order_id and pos.trailing:
                     curr_bar = self.aggregator.get_bar(sym)
                     if curr_bar and (curr_bar.low - 1.0) > pos.stop:
                         pos.stop = round(curr_bar.low - 1.0, 2)
@@ -887,13 +1058,14 @@ class LiveTradeSession:
             # Shared daily loss limit check
             if sum(p.pnl for p in self.positions) <= -self.cfg.max_daily_loss:
                 for p in self.positions:
-                    if p.status == "OPEN":
-                        p.close(p.last_price, ts, "EXIT_DAILY_LOSS")
-                        if getattr(p, "mode", "paper") == "live" and not p.exit_order_id:
-                            self._execute_live_exit(p, p.last_price, label="DAILY LOSS EXIT")
+                    if p.status == "OPEN" and not p.exit_order_id:
+                        if getattr(p, "mode", "paper") == "live":
+                            self._execute_live_exit(p, p.last_price, ts=ts, target_status="EXIT_DAILY_LOSS", label="DAILY LOSS EXIT")
+                        else:
+                            p.close(p.last_price, ts, "EXIT_DAILY_LOSS")
                 self._persist()
 
-            # Periodically write trades.csv so dashboard reflects live tick P&L and trailing stops
+            # Periodically write trades.csv to reflect live tick P&L and trailing stops
             now = time.time()
             has_open_pos = any(p.status == "OPEN" for p in self.positions)
             persist_interval = 1.0 if has_open_pos else 5.0
@@ -968,7 +1140,7 @@ class LiveTradeSession:
                                 pos.risk = abs(pos.entry - pos.initial_stop)
                                 status_changed = True
 
-                            if ord_st in ("REJECTED", "CANCELLED") and pos.status in ("OPEN", "PENDING"):
+                            if ord_st in _FAILED_ORDER_STATUSES and pos.status in ("OPEN", "PENDING"):
                                 pos.close(0.0, now_ts, f"ORDER_{ord_st}")
                                 position_status = pos.status
                                 status_changed = True
@@ -981,9 +1153,22 @@ class LiveTradeSession:
                             if matched_exit:
                                 exit_st = str(matched_exit.get("status") or matched_exit.get("order_status") or "").upper()
                                 trade_status += f" | EXIT_{exit_st} ({pos.exit_order_id})"
+                                if exit_st in _FAILED_ORDER_STATUSES and pos.status == "OPEN":
+                                    pos.exit_order_id = ""
+                                    if hasattr(pos, "_pending_exit_status"):
+                                        delattr(pos, "_pending_exit_status")
+                                    status_changed = True
+                                elif exit_st in _EXECUTED_ORDER_STATUSES and pos.status == "OPEN":
+                                    _sync_live_exit(self.broker, pos, broker_trades=broker_trades, broker_orders=broker_orders)
+                                    exit_px = pos.executed_exit if pos.executed_exit and pos.executed_exit > 0 else pos.last_price
+                                    target_st = getattr(pos, "_pending_exit_status", "") or "EXIT_STOP"
+                                    pos.close(exit_px, now_ts, target_st)
+                                    if hasattr(pos, "_pending_exit_status"):
+                                        delattr(pos, "_pending_exit_status")
+                                    status_changed = True
 
                     # For already-closed live trades, sync exit_order_id and executed exit price from broker
-                    if is_live and pos.status not in ("OPEN", "PENDING", "ORDER_REJECTED", "ORDER_CANCELLED"):
+                    if is_live and pos.status not in ("OPEN", "PENDING") and not pos.status.startswith("ORDER_"):
                         if _sync_live_exit(self.broker, pos, broker_trades=broker_trades, broker_orders=broker_orders):
                             status_changed = True
 
@@ -1009,49 +1194,56 @@ class LiveTradeSession:
                                 print(f"  [LIVE POSITION OPENED] {sym} confirmed open on broker (Qty: {int(net_qty)}, Entry: Rs {pos.entry:.2f})")
                             position_status = f"OPEN (Broker Qty: {int(net_qty)})"
                             bp_px = float(b_match.get("ltp") or b_match.get("last_price") or b_match.get("current_price") or b_match.get("market_price") or 0.0)
-                            if bp_px > 0 and pos.status == "OPEN":
+                            if bp_px > 0 and pos.status == "OPEN" and not pos.exit_order_id:
                                 pos.last_price = bp_px
-                                if pos.on_tick(bp_px, now_ts):
-                                    self._execute_live_exit(pos, bp_px, label="LIVE STOP HIT")
+                                if bp_px <= pos.stop:
+                                    self._execute_live_exit(pos, bp_px, ts=now_ts, target_status="EXIT_STOP", label="LIVE STOP HIT")
+                                    status_changed = True
+                                elif not pos.trailing and bp_px >= pos.entry + 1.0:
+                                    pos.trailing = True
+                                    pos.stop = max(pos.stop, pos.entry + 1.0)
                                     status_changed = True
                         else:
                             # Either net_qty == 0 or not present in broker open positions
-                            entry_filled = (
-                                pos.status == "OPEN"
-                                or ord_st in ("COMPLETE", "EXECUTED", "TRADED", "FILLED")
-                                or any(isinstance(t, dict) and str(t.get("order_id") or "") == pos.order_id for t in broker_trades)
+                            has_pending_ord, pending_st = self._has_pending_broker_order(
+                                broker_orders, sym, contract, order_id=pos.exit_order_id or pos.order_id
                             )
-                            if entry_filled and (pos.status == "OPEN" or b_match is not None or ord_st in ("COMPLETE", "EXECUTED", "TRADED", "FILLED")):
-                                sell_oid, sell_px = _find_sell_order_and_trade(
-                                    sym, contract, broker_orders, broker_trades, exit_order_id=pos.exit_order_id
-                                )
-                                if sell_oid:
-                                    pos.exit_order_id = sell_oid
-                                exit_px = sell_px if sell_px > 0 else pos.last_price
-                                if sell_px > 0:
-                                    pos.executed_exit = sell_px
-                                pos.close(exit_px, now_ts, "EXIT_EXTERNAL")
-                                position_status = f"CLOSED_ON_BROKER ({pos.exit_order_id})" if pos.exit_order_id else "CLOSED_ON_BROKER"
-                                status_changed = True
-                                print(f"  [LIVE EXTERNAL EXIT] {sym} closed on broker (Order ID: {pos.exit_order_id or 'N/A'}, Exit: Rs {pos.exit_price:.2f})")
-                            elif pos.status == "PENDING" or ord_st in _PENDING_ORDER_STATUSES or pos.executed_entry is None:
+                            if pos.exit_order_id:
+                                if has_pending_ord:
+                                    position_status = f"EXIT_PENDING ({pending_st})"
+                                else:
+                                    _sync_live_exit(self.broker, pos, broker_trades=broker_trades, broker_orders=broker_orders)
+                                    exit_px = pos.executed_exit if pos.executed_exit and pos.executed_exit > 0 else pos.last_price
+                                    target_st = getattr(pos, "_pending_exit_status", "") or "EXIT_EXTERNAL"
+                                    pos.close(exit_px, now_ts, target_st)
+                                    if hasattr(pos, "_pending_exit_status"):
+                                        delattr(pos, "_pending_exit_status")
+                                    position_status = f"CLOSED_ON_BROKER ({pos.exit_order_id})"
+                                    status_changed = True
+                            elif has_pending_ord or pos.status == "PENDING" or ord_st in _PENDING_ORDER_STATUSES or pos.executed_entry is None:
                                 if pos.status != "PENDING":
                                     pos.status = "PENDING"
                                     status_changed = True
                                 position_status = "PENDING"
                             else:
-                                sell_oid, sell_px = _find_sell_order_and_trade(
-                                    sym, contract, broker_orders, broker_trades, exit_order_id=pos.exit_order_id
+                                entry_filled = (
+                                    pos.status == "OPEN"
+                                    or ord_st in _EXECUTED_ORDER_STATUSES
+                                    or any(isinstance(t, dict) and str(t.get("order_id") or "") == pos.order_id for t in broker_trades)
                                 )
-                                if sell_oid:
-                                    pos.exit_order_id = sell_oid
-                                exit_px = sell_px if sell_px > 0 else pos.last_price
-                                if sell_px > 0:
-                                    pos.executed_exit = sell_px
-                                pos.close(exit_px, now_ts, "EXIT_EXTERNAL")
-                                position_status = f"CLOSED_ON_BROKER ({pos.exit_order_id})" if pos.exit_order_id else "CLOSED_ON_BROKER"
-                                status_changed = True
-                                print(f"  [LIVE EXTERNAL EXIT] {sym} closed on broker (Order ID: {pos.exit_order_id or 'N/A'}, Exit: Rs {pos.exit_price:.2f})")
+                                if entry_filled and (pos.status == "OPEN" or b_match is not None or ord_st in _EXECUTED_ORDER_STATUSES):
+                                    sell_oid, sell_px = _find_sell_order_and_trade(
+                                        sym, contract, broker_orders, broker_trades, exit_order_id=pos.exit_order_id
+                                    )
+                                    if sell_oid:
+                                        pos.exit_order_id = sell_oid
+                                    exit_px = sell_px if sell_px > 0 else pos.last_price
+                                    if sell_px > 0:
+                                        pos.executed_exit = sell_px
+                                    pos.close(exit_px, now_ts, "EXIT_EXTERNAL")
+                                    position_status = f"CLOSED_ON_BROKER ({pos.exit_order_id})" if pos.exit_order_id else "CLOSED_ON_BROKER"
+                                    status_changed = True
+                                    print(f"  [LIVE EXTERNAL EXIT] {sym} closed on broker (Order ID: {pos.exit_order_id or 'N/A'}, Exit: Rs {pos.exit_price:.2f})")
 
                     if pos.status == "OPEN":
                         diff = pos.last_price - pos.entry
@@ -1169,7 +1361,7 @@ class LiveTradeSession:
                     print(f"  [LIVE ORDER PLACED] {sym} BUY {new_pos.qty} {contract.option_type} {contract.strike} (Order ID: {order_id})")
 
                     _sync_live_activation(self.broker, new_pos, sym, contract, prefix="  ")
-                    if new_pos.status in ("ORDER_REJECTED", "ORDER_CANCELLED"):
+                    if new_pos.status.startswith("ORDER_"):
                         self.skipped.append((sym, f"order {new_pos.status.lower()}"))
                         continue
                 else:
@@ -1205,10 +1397,11 @@ class LiveTradeSession:
         with self.lock:
             now_ts = int(datetime.now(IST).timestamp())
             for p in self.positions:
-                if p.status == "OPEN":
-                    p.close(p.last_price, now_ts, "EXIT_FORCED")
-                    if getattr(p, "mode", "paper") == "live" and not p.exit_order_id:
-                        self._execute_live_exit(p, p.last_price, label="FORCE EXIT")
+                if p.status == "OPEN" and not p.exit_order_id:
+                    if getattr(p, "mode", "paper") == "live":
+                        self._execute_live_exit(p, p.last_price, ts=now_ts, target_status="EXIT_FORCED", label="FORCE EXIT")
+                    else:
+                        p.close(p.last_price, now_ts, "EXIT_FORCED")
             self._persist()
             print_report(self.positions, self.skipped, "force-exit time reached", mode=self.cfg.trading_mode)
         return self.positions
@@ -1421,8 +1614,6 @@ def main() -> None:
     daemon_cmd.add_argument("--live", action="store_true", help="run in live trading mode with real broker orders")
     daemon_cmd.add_argument("--paper", action="store_true", help="run in paper trading mode (simulation)")
 
-    dash = sub.add_parser("dashboard", help="open the trade dashboard in your browser")
-    dash.add_argument("--port", type=int, default=None)
     args = parser.parse_args()
 
     cfg = load_settings()
@@ -1448,11 +1639,6 @@ def main() -> None:
     if args.cmd == "daemon":
         from scheduler import run_forever      # imported here to avoid a circular import
         run_forever()
-        return
-
-    if args.cmd == "dashboard":
-        import dashboard
-        dashboard.serve(port=args.port or load_settings().dashboard_port)
         return
 
     if args.cmd == "universe":

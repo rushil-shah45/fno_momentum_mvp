@@ -780,6 +780,108 @@ class PositionStatusAndRefreshTests(unittest.TestCase):
         self.assertEqual(pos.exit_price, 105.8)
         self.assertEqual(pos.executed_exit, 105.8)
 
+    def test_icici_stock_code_and_strike_matching_in_broker_positions(self):
+        icici_contract = Contract("1001:RELIND:26-Nov-2026:2800.0:CE", "CE", date(2026, 11, 26), 2800.0, 250)
+        wrong_strike = {"stock_code": "RELIND", "strike_price": "2900", "right": "Call", "quantity": "250"}
+        wrong_right = {"stock_code": "RELIND", "strike_price": "2800", "right": "Put", "quantity": "250"}
+        right_pos = {"stock_code": "RELIND", "strike_price": "2800", "right": "Call", "quantity": "250", "ltp": "110.0"}
+
+        m, qty = run._find_broker_position([wrong_strike, wrong_right, right_pos], "RELIANCE", icici_contract)
+        self.assertIsNotNone(m)
+        self.assertEqual(qty, 250.0)
+        self.assertEqual(m["ltp"], "110.0")
+
+    def test_live_exit_waits_for_pending_sell_order_before_closing(self):
+        cfg = Settings(active_broker="icici", trading_mode="live")
+        icici_contract = Contract("1001:RELIND:26-Nov-2026:2800.0:CE", "CE", date(2026, 11, 26), 2800.0, 250)
+        pos = Position(
+            symbol="RELIANCE", direction="CALL", contract=icici_contract, lots=1,
+            entry_ts=1700000000, entry=100.0, initial_stop=95.0, stop=95.0, risk=5.0,
+            status="OPEN", mode="live", order_id="BUY123", executed_entry=100.0, last_price=100.0,
+        )
+        mock_broker = mock.MagicMock()
+        mock_broker.place_order.return_value = {"order_id": "SELL_PEND_1", "status": "PLACED"}
+        mock_broker.get_order_list.return_value = [
+            {"order_id": "SELL_PEND_1", "status": "Ordered", "action": "Sell", "stock_code": "RELIND"}
+        ]
+        mock_broker.get_trade_list.return_value = []
+        mock_broker.get_positions.return_value = [
+            {"stock_code": "RELIND", "strike_price": "2800", "right": "Call", "quantity": "250"}
+        ]
+
+        movers = [{"symbol": "RELIANCE", "direction": "CALL", "security_id": "RELIND", "close": 2800.0}]
+        picks = {"RELIANCE": icici_contract}
+        session = run.LiveTradeSession(cfg, mock_broker, movers, picks, [pos])
+
+        with mock.patch("run.today", return_value="2026-11-09"), mock.patch("run.time.sleep"):
+            session.on_tick("1001:RELIND:26-Nov-2026:2800.0:CE", price=94.0, ts=1700000060)
+            # Sell order is still Ordered on broker -> position must remain OPEN (waiting fill)
+            self.assertEqual(pos.status, "OPEN")
+            self.assertEqual(pos.exit_order_id, "SELL_PEND_1")
+
+            # 10s check while still Ordered -> must NOT mark EXIT_EXTERNAL or EXIT_STOP
+            report1 = session.check_status_10s()
+            self.assertEqual(pos.status, "OPEN")
+            self.assertIn("OPEN", report1["RELIANCE"]["position_status"])
+
+            # Now broker executes the SELL order and flattens position
+            mock_broker.get_order_list.return_value = [
+                {"order_id": "BUY123", "status": "Executed", "action": "Buy", "stock_code": "RELIND", "average_price": 100.0},
+                {"order_id": "SELL_PEND_1", "status": "Executed", "action": "Sell", "stock_code": "RELIND", "average_price": 93.5},
+            ]
+            mock_broker.get_trade_list.return_value = [
+                {"order_id": "SELL_PEND_1", "action": "SELL", "price": 93.5, "symbol": "RELIND"}
+            ]
+            mock_broker.get_positions.return_value = []
+            session.check_status_10s()
+            self.assertEqual(pos.status, "EXIT_STOP")
+            self.assertEqual(pos.exit_price, 93.5)
+
+    def test_live_exit_rejected_keeps_position_open_and_clears_exit_order_id(self):
+        cfg = Settings(active_broker="icici", trading_mode="live")
+        icici_contract = Contract("1001:RELIND:26-Nov-2026:2800.0:CE", "CE", date(2026, 11, 26), 2800.0, 250)
+        pos = Position(
+            symbol="RELIANCE", direction="CALL", contract=icici_contract, lots=1,
+            entry_ts=1700000000, entry=100.0, initial_stop=95.0, stop=95.0, risk=5.0,
+            status="OPEN", mode="live", order_id="BUY123", executed_entry=100.0, last_price=100.0,
+        )
+        mock_broker = mock.MagicMock()
+        mock_broker.place_order.return_value = {"order_id": "SELL_REJ_1", "status": "PLACED"}
+        mock_broker.get_order_list.return_value = [
+            {"order_id": "SELL_REJ_1", "status": "Rejected", "action": "Sell", "stock_code": "RELIND"}
+        ]
+
+        session = run.LiveTradeSession(cfg, mock_broker, [], {"RELIANCE": icici_contract}, [pos])
+        with mock.patch("run.today", return_value="2026-11-09"), mock.patch("run.time.sleep"):
+            session.on_tick("1001:RELIND:26-Nov-2026:2800.0:CE", price=94.0, ts=1700000060)
+
+        self.assertEqual(pos.status, "OPEN")
+        self.assertEqual(pos.exit_order_id, "")
+
+    def test_10s_check_keeps_pending_when_icici_order_queued(self):
+        cfg = Settings(active_broker="icici", trading_mode="live")
+        icici_contract = Contract("1001:RELIND:26-Nov-2026:2800.0:CE", "CE", date(2026, 11, 26), 2800.0, 250)
+        pos = Position(
+            symbol="RELIANCE", direction="CALL", contract=icici_contract, lots=1,
+            entry_ts=1700000000, entry=100.0, initial_stop=95.0, stop=95.0, risk=5.0,
+            status="PENDING", mode="live", order_id="BUY_Q1", last_price=100.0,
+        )
+        mock_broker = mock.MagicMock()
+        mock_broker.get_order_list.return_value = [
+            {"order_id": "BUY_Q1", "status": "Queued", "action": "Buy", "stock_code": "RELIND"}
+        ]
+        mock_broker.get_trade_list.return_value = []
+        mock_broker.get_positions.return_value = []
+
+        movers = [{"symbol": "RELIANCE", "direction": "CALL", "security_id": "RELIND", "close": 2800.0}]
+        picks = {"RELIANCE": icici_contract}
+        session = run.LiveTradeSession(cfg, mock_broker, movers, picks, [pos])
+        with mock.patch("run.today", return_value="2026-11-09"):
+            report = session.check_status_10s()
+
+        self.assertEqual(pos.status, "PENDING")
+        self.assertEqual(report["RELIANCE"]["position_status"], "PENDING")
+
 
 if __name__ == "__main__":
     unittest.main()
