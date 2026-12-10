@@ -882,6 +882,61 @@ class PositionStatusAndRefreshTests(unittest.TestCase):
         self.assertEqual(pos.status, "PENDING")
         self.assertEqual(report["RELIANCE"]["position_status"], "PENDING")
 
+    def test_10s_check_does_not_mark_exit_external_without_sell_order_or_trade(self):
+        """If broker get_positions misses an open position (or lags) with NO sell order/trade,
+        the position must remain OPEN and continue updating quotes/P&L.
+        """
+        cfg = Settings(active_broker="icici", trading_mode="live")
+        icici_contract = Contract("1001:RELIND:26-Nov-2026:2800.0:CE", "CE", date(2026, 11, 26), 2800.0, 250)
+        pos = Position(
+            symbol="RELIANCE", direction="CALL", contract=icici_contract, lots=1,
+            entry_ts=1700000000, entry=100.0, initial_stop=95.0, stop=95.0, risk=5.0,
+            status="OPEN", mode="live", order_id="BUY123", executed_entry=100.0, last_price=100.0,
+        )
+        mock_broker = mock.MagicMock()
+        mock_broker.quotes.return_value = {"1001:RELIND:26-Nov-2026:2800.0:CE": {"last_price": 103.5}}
+        mock_broker.get_order_list.return_value = [
+            {"order_id": "BUY123", "status": "Executed", "action": "Buy", "stock_code": "RELIND", "average_price": 100.0}
+        ]
+        mock_broker.get_trade_list.return_value = [
+            {"order_id": "BUY123", "action": "BUY", "price": 100.0, "stock_code": "RELIND"}
+        ]
+        mock_broker.get_positions.return_value = []
+
+        movers = [{"symbol": "RELIANCE", "direction": "CALL", "security_id": "RELIND", "close": 2800.0}]
+        picks = {"RELIANCE": icici_contract}
+        session = run.LiveTradeSession(cfg, mock_broker, movers, picks, [pos])
+        with mock.patch("run.today", return_value="2026-11-09"):
+            report = session.check_status_10s()
+
+        self.assertEqual(pos.status, "OPEN")
+        self.assertEqual(pos.last_price, 103.5)
+        self.assertEqual(report["RELIANCE"]["position_status"], "OPEN (Broker Syncing)")
+
+    def test_find_broker_position_skips_zero_qty_row_and_sums_active_qty(self):
+        icici_contract = Contract("1001:RELIND:26-Nov-2026:2800.0:CE", "CE", date(2026, 11, 26), 2800.0, 250)
+        zero_row = {"stock_code": "RELIND", "strike_price": "2800", "right": "Call", "quantity": "0"}
+        active_row = {"stock_code": "RELIND", "strike_price": "2800", "right": "Call", "quantity": "250", "ltp": "112.0"}
+
+        m, qty = run._find_broker_position([zero_row, active_row], "RELIANCE", icici_contract)
+        self.assertIsNotNone(m)
+        self.assertEqual(qty, 250.0)
+        self.assertEqual(m["ltp"], "112.0")
+
+    def test_icici_get_positions_returns_none_on_api_error(self):
+        from broker import ICICIDirect
+        client = object.__new__(ICICIDirect)
+        client.breeze = mock.MagicMock()
+        client.breeze.get_portfolio_positions.return_value = {"Status": 500, "Error": "Limit exceed", "Success": None}
+        self.assertIsNone(client.get_positions())
+
+        client.breeze.get_portfolio_positions.side_effect = RuntimeError("network timeout")
+        self.assertIsNone(client.get_positions())
+
+        client.breeze.get_portfolio_positions.side_effect = None
+        client.breeze.get_portfolio_positions.return_value = {"Status": 200, "Error": "No Data Found", "Success": None}
+        self.assertEqual(client.get_positions(), [])
+
 
 if __name__ == "__main__":
     unittest.main()

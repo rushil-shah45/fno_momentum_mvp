@@ -432,15 +432,17 @@ class INDMoney:
             log.warning("INDMoney get_order_list error: %s", e)
             return []
 
-    def get_positions(self) -> list[dict]:
-        """Fetch open derivative positions from INDMoney."""
+    def get_positions(self) -> list[dict] | None:
+        """Fetch open derivative positions from INDMoney.
+        Returns None on API/network error so callers don't mistake an error for 0 positions.
+        """
         try:
             res = self._get("/portfolio/positions", params={"segment": "derivative", "product": "margin"})
             items = res.get("result") or res.get("data") or res
             return items if isinstance(items, list) else []
         except Exception as e:
             log.warning("INDMoney get_positions error: %s", e)
-            return []
+            return None
 
 
 class ICICIDirect:
@@ -855,16 +857,30 @@ class ICICIDirect:
             log.warning("ICICI get_order_list error: %s", e)
         return []
 
-    def get_positions(self) -> list[dict]:
-        """Fetch open portfolio positions from ICICI Direct Breeze."""
+    def get_positions(self) -> list[dict] | None:
+        """Fetch open portfolio positions from ICICI Direct Breeze.
+        Returns None on API/network error so callers don't mistake an error for 0 positions.
+        """
         try:
             res = self.breeze.get_portfolio_positions()
-            if isinstance(res, dict) and res.get("Success"):
-                items = res["Success"]
+            if isinstance(res, dict):
+                err = res.get("Error")
+                status = res.get("Status")
+                if err and "no data" not in str(err).lower() and "no record" not in str(err).lower():
+                    log.warning("ICICI get_positions API error (status=%s): %s", status, err)
+                    return None
+                if status not in (None, 200, "200") and not res.get("Success"):
+                    log.warning("ICICI get_positions non-200 status=%s: %s", status, res)
+                    return None
+                items = res.get("Success")
+                if items is None:
+                    return []
                 return items if isinstance(items, list) else [items]
+            log.warning("ICICI get_positions unexpected response: %r", res)
+            return None
         except Exception as e:
             log.warning("ICICI get_positions error: %s", e)
-        return []
+            return None
 
 
 # ------------------------------------------------------- live WebSocket streaming

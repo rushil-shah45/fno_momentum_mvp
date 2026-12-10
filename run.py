@@ -374,9 +374,11 @@ def _matches_symbol_or_contract(item: dict, sym: str, contract: Contract | None)
     ).strip()
 
     sym_match = False
-    if sym and o_sym and (sym in o_sym or o_sym in sym):
+    sym_u = sym.upper() if sym else ""
+    o_sym_u = o_sym.upper() if o_sym else ""
+    if sym_u and o_sym_u and (sym_u in o_sym_u or o_sym_u in sym_u):
         sym_match = True
-    elif sym and o_sec and sym in o_sec:
+    elif sym_u and o_sec and sym_u in o_sec.upper():
         sym_match = True
     elif contract and o_sec and (contract.security_id in o_sec or o_sec in contract.security_id):
         sym_match = True
@@ -409,26 +411,36 @@ def _matches_symbol_or_contract(item: dict, sym: str, contract: Contract | None)
 
 
 def _find_broker_position(broker_positions, sym: str, contract: Contract | None) -> tuple[dict | None, float]:
-    """Find a matching position entry in broker_positions and return (match_dict, net_qty)."""
+    """Find matching position entries in broker_positions and return (best_match_dict, total_net_qty)."""
     if not isinstance(broker_positions, list):
         return None, 0.0
+    first_match: dict | None = None
+    active_match: dict | None = None
+    total_qty = 0.0
     for bp in broker_positions:
         if not isinstance(bp, dict):
             continue
         if _matches_symbol_or_contract(bp, sym, contract):
+            if first_match is None:
+                first_match = bp
             raw_qty = (
                 bp.get("net_qty") if bp.get("net_qty") not in (None, "") else
                 bp.get("netQty") if bp.get("netQty") not in (None, "") else
                 bp.get("net_quantity") if bp.get("net_quantity") not in (None, "") else
                 bp.get("quantity") if bp.get("quantity") not in (None, "") else
+                bp.get("open_quantity") if bp.get("open_quantity") not in (None, "") else
                 bp.get("qty")
             )
             try:
-                net_qty = float(raw_qty or 0.0)
+                qty = float(raw_qty or 0.0)
             except (TypeError, ValueError):
-                net_qty = 0.0
-            return bp, net_qty
-    return None, 0.0
+                qty = 0.0
+            total_qty += qty
+            if qty > 0 and active_match is None:
+                active_match = bp
+    if first_match is None:
+        return None, 0.0
+    return (active_match or first_match), total_qty
 
 
 def _sync_live_activation(broker, pos: Position, sym: str, contract: Contract, prefix: str = "",
@@ -1235,15 +1247,18 @@ class LiveTradeSession:
                                     sell_oid, sell_px = _find_sell_order_and_trade(
                                         sym, contract, broker_orders, broker_trades, exit_order_id=pos.exit_order_id
                                     )
-                                    if sell_oid:
-                                        pos.exit_order_id = sell_oid
-                                    exit_px = sell_px if sell_px > 0 else pos.last_price
-                                    if sell_px > 0:
-                                        pos.executed_exit = sell_px
-                                    pos.close(exit_px, now_ts, "EXIT_EXTERNAL")
-                                    position_status = f"CLOSED_ON_BROKER ({pos.exit_order_id})" if pos.exit_order_id else "CLOSED_ON_BROKER"
-                                    status_changed = True
-                                    print(f"  [LIVE EXTERNAL EXIT] {sym} closed on broker (Order ID: {pos.exit_order_id or 'N/A'}, Exit: Rs {pos.exit_price:.2f})")
+                                    if sell_oid or sell_px > 0:
+                                        if sell_oid:
+                                            pos.exit_order_id = sell_oid
+                                        exit_px = sell_px if sell_px > 0 else pos.last_price
+                                        if sell_px > 0:
+                                            pos.executed_exit = sell_px
+                                        pos.close(exit_px, now_ts, "EXIT_EXTERNAL")
+                                        position_status = f"CLOSED_ON_BROKER ({pos.exit_order_id})" if pos.exit_order_id else "CLOSED_ON_BROKER"
+                                        status_changed = True
+                                        print(f"  [LIVE EXTERNAL EXIT] {sym} closed on broker (Order ID: {pos.exit_order_id or 'N/A'}, Exit: Rs {pos.exit_price:.2f})")
+                                    else:
+                                        position_status = "OPEN (Broker Syncing)"
 
                     if pos.status == "OPEN":
                         diff = pos.last_price - pos.entry
