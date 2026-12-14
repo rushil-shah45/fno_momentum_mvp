@@ -18,14 +18,14 @@ import os
 import tempfile
 import threading
 import time
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from broker import (INDMoney, ICICIDirect, build_universe, get_broker, get_stream,
                     load_master, option_contracts)
 from settings import ROOT, Settings, load_settings
-from strategy import (ENTRY_CUTOFF_TIME, IST, Bar, CandleAggregator, OpeningRange, Position, classify, fmt_time,
-                      open_position, pick_atm, rank_movers, run_session)
+from strategy import (ENTRY_CUTOFF_TIME, IST, MARKET_OPEN, Bar, CandleAggregator, OpeningRange, Position, classify,
+                      fmt_time, open_position, pick_atm, rank_movers, run_session)
 
 DATA = ROOT / "data"
 log = logging.getLogger("run")
@@ -97,13 +97,18 @@ def cmd_scan(cfg: Settings, use_history: bool) -> None:
 
     broker, day = get_broker(cfg), today()
     now = datetime.now(IST).time()
-    # At 09:20-09:21 the 5-min OHLC is fully formed in one quote request.
-    # Outside that window we fall back to ~1 request per stock (historical candles).
-    live = not use_history and (now.hour, now.minute) in {(9, 20), (9, 21)}
+    # At opening-candle close (e.g. 09:16-09:17 for 1m, 09:20-09:21 for 5m) the opening OHLC
+    # is fully formed in one quote request. Outside that window we fall back to historical candles.
+    close_dt = datetime.combine(date.today(), MARKET_OPEN) + timedelta(minutes=cfg.timeframe_minutes)
+    next_dt = close_dt + timedelta(minutes=1)
+    live = not use_history and (now.hour, now.minute) in {
+        (close_dt.hour, close_dt.minute),
+        (next_dt.hour, next_dt.minute),
+    }
     quotes = broker.quotes([u["security_id"] for u in universe])   # also gives prev close
     if quotes_are_stale(quotes, datetime.now(IST)):
         raise NoMarketData("quotes are not from today (market holiday?)")
-    print(f"Scanning {len(universe)} stocks ({'live snapshot' if live else 'historical candles'})...")
+    print(f"Scanning {len(universe)} stocks ({'live snapshot' if live else 'historical candles'}, {cfg.timeframe_label} TF)...")
 
     setups = []
     for u in universe:
@@ -115,7 +120,10 @@ def cmd_scan(cfg: Settings, use_history: bool) -> None:
                                    float(q.get("last_price") or o["close"]), float(q.get("volume", 0)))
             else:
                 rng = broker.stock_opening_range(sid, day)
-            direction, reason, range_pct = classify(rng, cfg.tolerance, cfg.close_zone, cfg.max_range_pct)
+            direction, reason, range_pct = classify(
+                rng, cfg.tolerance, cfg.close_zone, cfg.max_range_pct,
+                timeframe_minutes=cfg.timeframe_minutes,
+            )
             prev_close = float(q.get("ohlc", {}).get("close") or 0)
             last = float(q.get("last_price") or 0)
             change = (last - prev_close) / prev_close * 100 if prev_close and last else 0.0
@@ -680,7 +688,8 @@ def simulate_once(cfg: Settings, broker, movers: list[dict], picks: dict,
 
         pos, rest, why = open_position(sym, m["direction"], contract, bars,
                                        cfg.max_risk_per_trade, cfg.enforce_risk_limit,
-                                       spot_bars=spot_bars)
+                                       spot_bars=spot_bars,
+                                       timeframe_minutes=cfg.timeframe_minutes)
         if pos is None:
             skipped.append((sym, why))
             continue
@@ -836,7 +845,7 @@ class LiveTradeSession:
                 seen.add(p.symbol)
                 deduped.append(p)
         self.positions = deduped
-        self.aggregator = CandleAggregator(interval_seconds=300)
+        self.aggregator = CandleAggregator(interval_seconds=cfg.timeframe_seconds)
         self.lock = threading.RLock()
         self.last_csv_write = 0.0
         self.last_tick_time = time.time()
@@ -1347,7 +1356,8 @@ class LiveTradeSession:
                 bars = self.broker.option_candles(contract.security_id, today())
                 new_pos, rest, why = open_position(sym, m["direction"], contract, bars,
                                                    self.cfg.max_risk_per_trade, self.cfg.enforce_risk_limit,
-                                                   spot_bars=spot_bars)
+                                                   spot_bars=spot_bars,
+                                                   timeframe_minutes=self.cfg.timeframe_minutes)
                 if new_pos is None:
                     print(f"  [30s REFRESH] Script {sym}: {why}")
                     continue

@@ -7,8 +7,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from strategy import (IST, Bar, Contract, OpeningRange, Position, classify, open_position,
-                      pick_atm, rank_movers, run_session)
+from settings import Settings, load_settings, parse_timeframe
+from strategy import (IST, Bar, Contract, OpeningRange, Position, classify, entry_time_for,
+                      open_position, pick_atm, rank_movers, run_session, trade_cutoff_for)
 
 
 def ts(hhmm: str) -> int:
@@ -191,6 +192,71 @@ class PositionTests(unittest.TestCase):
         note = run_session([prior_pos, pos], {"X": rest}, 10**9, time(15, 0))
         self.assertEqual(prior_pos.status, "EXIT_STOP")
         self.assertEqual(pos.status, "OPEN")
+
+
+class TimeframeTests(unittest.TestCase):
+    def test_parse_timeframe_variants(self):
+        self.assertEqual(parse_timeframe("1m"), 1)
+        self.assertEqual(parse_timeframe("5m"), 5)
+        self.assertEqual(parse_timeframe("15min"), 15)
+        self.assertEqual(parse_timeframe("1minute"), 1)
+        self.assertEqual(parse_timeframe("5"), 5)
+        with self.assertRaises(ValueError):
+            parse_timeframe("0m")
+        with self.assertRaises(ValueError):
+            parse_timeframe("abc")
+
+    def test_settings_timeframe_properties(self):
+        cfg_1m = Settings(timeframe_minutes=1)
+        self.assertEqual(cfg_1m.candle_interval, "1minute")
+        self.assertEqual(cfg_1m.timeframe_seconds, 60)
+        self.assertEqual(cfg_1m.timeframe_label, "1m")
+
+        cfg_5m = Settings(timeframe_minutes=5)
+        self.assertEqual(cfg_5m.candle_interval, "5minute")
+        self.assertEqual(cfg_5m.timeframe_seconds, 300)
+        self.assertEqual(cfg_5m.timeframe_label, "5m")
+
+    def test_load_settings_reads_env_timeframe(self):
+        import os
+        from unittest import mock
+        with mock.patch.dict(os.environ, {"TIMEFRAME": "5m"}):
+            self.assertEqual(load_settings().timeframe_minutes, 5)
+        with mock.patch.dict(os.environ, {"TIMEFRAME": "1m"}):
+            self.assertEqual(load_settings().timeframe_minutes, 1)
+
+    def test_1m_entry_and_cutoff_windows(self):
+        self.assertEqual(entry_time_for(1), time(9, 16))
+        self.assertEqual(trade_cutoff_for(1), time(11, 29))
+        self.assertEqual(entry_time_for(5), time(9, 20))
+        self.assertEqual(trade_cutoff_for(5), time(11, 25))
+
+    def test_open_position_1m_breakout_at_0916(self):
+        spot_bars = [bar("09:15", 2500, 2510, 2498, 2508),
+                     bar("09:16", 2508, 2515, 2507, 2514)]
+        opt_bars = [bar("09:15", 50, 54, 48, 53),
+                    bar("09:16", 53, 60, 52, 59),
+                    bar("09:17", 59, 63, 57, 61)]
+        pos, rest, why = open_position("RELIANCE", "CALL", CE, opt_bars, 5000, True,
+                                       spot_bars=spot_bars, timeframe_minutes=1)
+        self.assertIsNotNone(pos)
+        self.assertEqual(why, "")
+        self.assertEqual((pos.entry, pos.initial_stop), (59, 48))
+        self.assertEqual(len(rest), 1)
+
+    def test_open_position_1m_cutoff_1129_allowed_1130_rejected(self):
+        bars_ok = [bar("09:15", 95, 100, 90, 98),
+                   bar("11:29", 100, 105, 99, 102)]
+        pos, _, why = open_position("X", "CALL", CE, bars_ok, 5000, True, timeframe_minutes=1)
+        self.assertIsNotNone(pos)
+        self.assertEqual(why, "")
+
+        bars_late = [bar("09:15", 95, 100, 90, 98),
+                     bar("09:16", 96, 99, 95, 97),
+                     bar("11:30", 100, 105, 99, 102)]
+        pos2, _, why2 = open_position("X", "CALL", CE, bars_late, 5000, True, timeframe_minutes=1)
+        self.assertIsNone(pos2)
+        self.assertEqual(why2, "no breakout/breakdown confirmation by 11:30")
 
 
 if __name__ == "__main__":

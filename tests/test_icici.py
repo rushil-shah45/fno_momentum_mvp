@@ -295,6 +295,8 @@ class ICICIBrokerTests(unittest.TestCase):
                 self.assertIsInstance(bars[0], Bar)
                 self.assertEqual(bars[0].open, 2500.0)
                 self.assertEqual(bars[1].close, 2528.0)
+                _, kwargs = instance.get_historical_data_v2.call_args
+                self.assertEqual(kwargs["interval"], "1minute")
 
 
 if __name__ == "__main__":

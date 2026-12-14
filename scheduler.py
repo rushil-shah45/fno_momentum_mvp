@@ -22,15 +22,20 @@ from logging.handlers import RotatingFileHandler
 import auth
 import run
 from settings import ROOT, load_settings
-from strategy import IST
+from strategy import IST, MARKET_OPEN
 
 log = logging.getLogger("scanner")
 
 LOGIN_AT = time(8, 55)             # 08:55 AM IST daily re-authentication
 UNIVERSE_AT = time(9, 0)
-SCAN_AT = time(9, 20, 5)           # inside the 09:20-09:21 live-snapshot window
+SCAN_AT = time(9, 20, 5)           # default 5m live-snapshot time; overridden per TIMEFRAME
 SCAN_RETRY_UNTIL = time(11, 0)     # late scans fall back to historical candles
 RETRY_PAUSE = 60                   # seconds between retries
+
+
+def scan_time_for(timeframe_minutes: int) -> time:
+    """Return the IST scan time (5s after the 09:15 opening candle closes)."""
+    return (datetime.combine(date.today(), MARKET_OPEN) + timedelta(minutes=timeframe_minutes, seconds=5)).time()
 
 
 def now_ist() -> datetime:
@@ -161,7 +166,10 @@ def process_day(day: date) -> None:
     attempt("universe", run.cmd_universe, until=time(9, 15) if fresh_today else SCAN_RETRY_UNTIL,
             run_once_if_past=not fresh_today)
 
-    sleep_until(at(day, SCAN_AT))
+    scan_at = scan_time_for(cfg.timeframe_minutes) if cfg else SCAN_AT
+    log.info("%s: waiting until %s (%s TF) to scan", day, scan_at.strftime("%H:%M:%S"),
+             cfg.timeframe_label if cfg else "5m")
+    sleep_until(at(day, scan_at))
     if not run.load_movers():
         log.info("%s: scanning", day)
         try:

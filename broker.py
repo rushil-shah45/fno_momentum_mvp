@@ -9,7 +9,7 @@ import logging
 import threading
 import time
 import zipfile
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Callable
 
@@ -254,31 +254,33 @@ class INDMoney:
         d = datetime.strptime(day, "%Y-%m-%d").date()
         start_dt = datetime.combine(d, datetime.strptime("09:15:00", "%H:%M:%S").time(), tzinfo=IST)
         end_dt = datetime.combine(d, datetime.strptime("15:30:00", "%H:%M:%S").time(), tzinfo=IST)
-        return self._candles(security_id, "5minute", start_dt, end_dt)
+        return self._candles(security_id, self.cfg.candle_interval, start_dt, end_dt)
 
     def stock_candles(self, security_id: str, day: str) -> list[Bar]:
-        """Fetch 5-min intraday stock bars for the underlying spot."""
+        """Fetch intraday stock bars for the underlying spot at the configured timeframe."""
         d = datetime.strptime(day, "%Y-%m-%d").date()
         start_dt = datetime.combine(d, datetime.strptime("09:15:00", "%H:%M:%S").time(), tzinfo=IST)
         end_dt = datetime.combine(d, datetime.strptime("15:30:00", "%H:%M:%S").time(), tzinfo=IST)
-        return self._candles(security_id, "5minute", start_dt, end_dt)
+        return self._candles(security_id, self.cfg.candle_interval, start_dt, end_dt)
 
     def stock_opening_range(self, security_id: str, day: str) -> OpeningRange:
-        """Fetch the 09:15 5-min candle as the opening range (5m TF)."""
+        """Fetch the 09:15 opening candle at the configured timeframe."""
         d = datetime.strptime(day, "%Y-%m-%d").date()
+        tf = self.cfg.timeframe_minutes
         start_dt = datetime.combine(d, datetime.strptime("09:15:00", "%H:%M:%S").time(), tzinfo=IST)
-        end_dt = datetime.combine(d, datetime.strptime("09:21:00", "%H:%M:%S").time(), tzinfo=IST)
-        bars = self._candles(security_id, "5minute", start_dt, end_dt)
-        if not bars:
+        end_dt = start_dt + timedelta(minutes=tf + 1)
+        bars = self._candles(security_id, self.cfg.candle_interval, start_dt, end_dt)
+        if not bars and tf > 1:
             bars = self._candles(security_id, "1minute", start_dt, end_dt)
             if bars:
                 o = bars[0].open
-                h = max(b.high for b in bars[:5])
-                l = min(b.low for b in bars[:5])
-                c = bars[min(4, len(bars) - 1)].close
-                v = sum(b.volume for b in bars[:5])
+                h = max(b.high for b in bars[:tf])
+                l = min(b.low for b in bars[:tf])
+                c = bars[min(tf - 1, len(bars) - 1)].close
+                v = sum(b.volume for b in bars[:tf])
                 return OpeningRange(o, h, l, c, v)
-            raise RuntimeError(f"09:15 5-min candle not available for {security_id}")
+        if not bars:
+            raise RuntimeError(f"09:15 {self.cfg.timeframe_label} candle not available for {security_id}")
         b = bars[0]
         return OpeningRange(b.open, b.high, b.low, b.close, b.volume)
 
@@ -525,9 +527,9 @@ class ICICIDirect:
         return out
 
     def stock_opening_range(self, security_id: str, day: str) -> OpeningRange:
-        """Fetch the 09:15 5-min candle as opening range."""
+        """Fetch the 09:15 opening candle at the configured timeframe."""
         res = self.breeze.get_historical_data_v2(
-            interval="5minute",
+            interval=self.cfg.candle_interval,
             from_date=f"{day}T06:00:00.000Z",
             to_date=f"{day}T12:00:00.000Z",
             stock_code=security_id,
@@ -536,7 +538,7 @@ class ICICIDirect:
         )
         if not isinstance(res, dict) or not res.get("Success"):
             err_msg = res.get("Error") if isinstance(res, dict) else res
-            raise RuntimeError(f"09:15 5-min candle not available: {err_msg}")
+            raise RuntimeError(f"09:15 {self.cfg.timeframe_label} candle not available: {err_msg}")
 
         candles = res["Success"]
         for c in candles:
@@ -546,10 +548,10 @@ class ICICIDirect:
                     float(c["open"]), float(c["high"]), float(c["low"]),
                     float(c["close"]), float(c.get("volume", 0.0))
                 )
-        raise RuntimeError("09:15 5-min candle not available")
+        raise RuntimeError(f"09:15 {self.cfg.timeframe_label} candle not available")
 
     def option_candles(self, security_id: str, day: str) -> list[Bar]:
-        """Fetch 5-min intraday option bars."""
+        """Fetch intraday option bars at the configured timeframe."""
         parts = security_id.split(":")
         if len(parts) >= 5:
             _, stock_code, expiry_str, strike_str, opt_type = parts[:5]
@@ -562,7 +564,7 @@ class ICICIDirect:
             exp_date = f"{expiry_str.strip()}T06:00:00.000Z"
 
         res = self.breeze.get_historical_data_v2(
-            interval="5minute",
+            interval=self.cfg.candle_interval,
             from_date=f"{day}T06:00:00.000Z",
             to_date=f"{day}T15:30:00.000Z",
             stock_code=stock_code,
@@ -592,9 +594,9 @@ class ICICIDirect:
         return bars
 
     def stock_candles(self, security_id: str, day: str) -> list[Bar]:
-        """Fetch 5-min intraday stock bars for the underlying spot."""
+        """Fetch intraday stock bars for the underlying spot at the configured timeframe."""
         res = self.breeze.get_historical_data_v2(
-            interval="5minute",
+            interval=self.cfg.candle_interval,
             from_date=f"{day}T06:00:00.000Z",
             to_date=f"{day}T15:30:00.000Z",
             stock_code=security_id,

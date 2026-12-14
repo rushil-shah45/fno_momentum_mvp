@@ -12,9 +12,19 @@ from zoneinfo import ZoneInfo
 
 IST = ZoneInfo("Asia/Kolkata")
 MARKET_OPEN = time(9, 15)
-ENTRY_TIME = time(9, 20)       # v1.1: 5-min candle at 09:15 closes at 09:20
-TRADE_CUTOFF = time(11, 25)    # v1.1: last confirmation candle allowed (closes at 11:30)
+ENTRY_TIME = time(9, 20)       # 5-min candle at 09:15 closes at 09:20 (default)
+TRADE_CUTOFF = time(11, 25)    # last 5-min confirmation candle allowed (closes at 11:30)
 ENTRY_CUTOFF_TIME = time(11, 30)  # No new trades allowed at or after 11:30 AM IST
+
+
+def entry_time_for(timeframe_minutes: int) -> time:
+    """Return the first confirmation candle timestamp (MARKET_OPEN + timeframe)."""
+    return (datetime.combine(date.today(), MARKET_OPEN) + timedelta(minutes=timeframe_minutes)).time()
+
+
+def trade_cutoff_for(timeframe_minutes: int) -> time:
+    """Return the last confirmation candle start time whose close is <= 11:30 IST."""
+    return (datetime.combine(date.today(), ENTRY_CUTOFF_TIME) - timedelta(minutes=timeframe_minutes)).time()
 
 
 # --------------------------------------------------------------------------- data
@@ -56,11 +66,11 @@ def fmt_time(ts: int | None) -> str:
 
 # ------------------------------------------------------------ 1. the setup signal
 def classify(r: OpeningRange, tolerance: float, close_zone: float,
-             max_range_pct: float) -> tuple[str, str, float]:
-    """Return (direction, reason, range_pct) for the 09:15 5-min opening candle.
+             max_range_pct: float, timeframe_minutes: int = 5) -> tuple[str, str, float]:
+    """Return (direction, reason, range_pct) for the 09:15 opening candle.
 
-    CALL: Open = Low  and the 5-min close in the top 20% of the range (bullish candle).
-    PUT : Open = High and the 5-min close in the bottom 20% of the range (bearish candle).
+    CALL: Open = Low  and the close in the top 20% of the range (bullish candle).
+    PUT : Open = High and the close in the bottom 20% of the range (bearish candle).
     direction is "" when the stock does not qualify.
     """
     rng = r.high - r.low
@@ -73,9 +83,9 @@ def classify(r: OpeningRange, tolerance: float, close_zone: float,
     close_near_high = (r.high - r.close) <= rng * close_zone
     close_near_low = (r.close - r.low) <= rng * close_zone
     if abs(r.open - r.low) <= tolerance and close_near_high:
-        return "CALL", "Open = Low, 5-min close near High (bullish)", range_pct
+        return "CALL", f"Open = Low, {timeframe_minutes}-min close near High (bullish)", range_pct
     if abs(r.high - r.open) <= tolerance and close_near_low:
-        return "PUT", "Open = High, 5-min close near Low (bearish)", range_pct
+        return "PUT", f"Open = High, {timeframe_minutes}-min close near Low (bearish)", range_pct
     return "", "pattern not qualified", range_pct
 
 
@@ -229,16 +239,17 @@ class CandleAggregator:
 
 def open_position(symbol: str, direction: str, contract: Contract, bars: list[Bar],
                   max_risk: float, enforce_risk: bool,
-                  spot_bars: list[Bar] | None = None
+                  spot_bars: list[Bar] | None = None,
+                  timeframe_minutes: int = 5
                   ) -> tuple[Position | None, list[Bar], str]:
     """Build the paper position from option candles and optional spot candles.
 
-    v1.1 logic (5-min timeframe, breakout/breakdown confirmation until 11:30):
-      - When spot_bars are provided, 5m confirmation check evaluates on the SPOT chart:
-          * Opening bar  = the 09:15 5-min spot candle (timestamp 09:15, closes at 09:20).
-          * Confirmation = first 5-min spot candle at or after 09:20 whose CLOSE breaks
+    Breakout/breakdown confirmation until 11:30 on the configured timeframe:
+      - When spot_bars are provided, confirmation check evaluates on the SPOT chart:
+          * Opening bar  = the 09:15 spot candle.
+          * Confirmation = first spot candle at or after entry_time whose CLOSE breaks
                            above the 09:15 spot high (CALL) or below the 09:15 spot low (PUT),
-                           and whose start time is <= TRADE_CUTOFF (11:25 IST, closes 11:30).
+                           and whose start time is <= trade_cutoff (closes <= 11:30 IST).
           * Entry        = close price of the option candle matching the spot confirmation candle.
           * Stop         = low of the 09:15 option candle.
       - When spot_bars are omitted (fallback/legacy):
@@ -247,13 +258,17 @@ def open_position(symbol: str, direction: str, contract: Contract, bars: list[Ba
 
     Returns (position or None, remaining bars after entry, skip_reason).
     """
+    entry_t = entry_time_for(timeframe_minutes)
+    cutoff_t = trade_cutoff_for(timeframe_minutes)
+    win_label = f"{entry_t.strftime('%H:%M')}-11:30"
+
     if spot_bars:
         spot_opening = [b for b in spot_bars if clock(b.ts) == MARKET_OPEN]
-        spot_window = [b for b in spot_bars if ENTRY_TIME <= clock(b.ts) <= TRADE_CUTOFF]
+        spot_window = [b for b in spot_bars if entry_t <= clock(b.ts) <= cutoff_t]
         if not spot_opening:
             return None, [], "no 09:15 candle available on spot"
         if not spot_window:
-            return None, [], "no 5-min candles in confirmation window (09:20-11:30)"
+            return None, [], f"no {timeframe_minutes}-min candles in confirmation window ({win_label})"
 
         spot_setup = spot_opening[0]
         spot_setup_high = spot_setup.high
@@ -291,7 +306,7 @@ def open_position(symbol: str, direction: str, contract: Contract, bars: list[Ba
         if entry <= 0 or risk <= 0:
             return None, [], "invalid entry or zero risk"
 
-        all_later = [b for b in bars if clock(b.ts) >= ENTRY_TIME]
+        all_later = [b for b in bars if clock(b.ts) >= entry_t]
         rest = [b for b in all_later if b.ts > confirm_opt_bar.ts]
         lots = 1
         pos = Position(symbol, direction, contract, lots, confirm_spot_bar.ts, entry, stop, stop,
@@ -299,16 +314,16 @@ def open_position(symbol: str, direction: str, contract: Contract, bars: list[Ba
         return pos, rest, ""
 
     opening = [b for b in bars if clock(b.ts) == MARKET_OPEN]
-    # Confirmation window: 09:20 up to and including 11:25 (that candle closes at 11:30)
-    window = [b for b in bars if ENTRY_TIME <= clock(b.ts) <= TRADE_CUTOFF]
-    all_later = [b for b in bars if clock(b.ts) >= ENTRY_TIME]
+    # Confirmation window: entry_t up to and including cutoff_t (closes <= 11:30)
+    window = [b for b in bars if entry_t <= clock(b.ts) <= cutoff_t]
+    all_later = [b for b in bars if clock(b.ts) >= entry_t]
 
     if not opening:
         return None, [], "no 09:15 candle available"
     if not window:
-        return None, [], "no 5-min candles in confirmation window (09:20-11:30)"
+        return None, [], f"no {timeframe_minutes}-min candles in confirmation window ({win_label})"
 
-    setup = opening[0]                   # the 09:15 5-min candle
+    setup = opening[0]                   # the 09:15 opening candle
     setup_high = setup.high
     setup_low = setup.low
 

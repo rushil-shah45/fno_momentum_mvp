@@ -3,11 +3,24 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass
 from datetime import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
+
+
+def parse_timeframe(raw: str) -> int:
+    """Parse a timeframe string (e.g. '1m', '5m', '15m', '1minute', '5') into integer minutes."""
+    val = raw.strip().lower()
+    m = re.fullmatch(r"(\d+)\s*(?:m|min|mins|minute|minutes)?", val)
+    if not m:
+        raise ValueError(f"Invalid TIMEFRAME '{raw}'. Expected values like '1m', '5m', '15m'.")
+    minutes = int(m.group(1))
+    if minutes <= 0:
+        raise ValueError(f"TIMEFRAME must be positive, got '{raw}'.")
+    return minutes
 
 
 def _read_env_file(path: Path) -> dict[str, str]:
@@ -51,10 +64,26 @@ class Settings:
     enforce_risk_limit: bool = True
 
     # Strategy constants (see README for the reasoning behind each one)
+    timeframe_minutes: int = 1      # candle timeframe in minutes (e.g. 1 for 1m, 5 for 5m)
     tolerance: float = 0.05         # "Open = Low" allows one NSE tick of slack
-    close_zone: float = 0.20        # 5-min close must be in top/bottom 20% of range
-    max_range_pct: float = 3.0      # skip stocks whose 5-min range is > 3%
+    close_zone: float = 0.20        # opening close must be in top/bottom 20% of range
+    max_range_pct: float = 3.0      # skip stocks whose opening range is > 3%
     min_days_to_expiry: int = 3     # avoid contracts about to expire
+
+    @property
+    def candle_interval(self) -> str:
+        """Broker historical API interval string (e.g. '1minute', '5minute')."""
+        return f"{self.timeframe_minutes}minute"
+
+    @property
+    def timeframe_seconds(self) -> int:
+        """Candle interval in seconds for tick aggregation."""
+        return self.timeframe_minutes * 60
+
+    @property
+    def timeframe_label(self) -> str:
+        """Human-readable timeframe label (e.g. '1m', '5m')."""
+        return f"{self.timeframe_minutes}m"
 
 
 def load_settings() -> Settings:
@@ -63,6 +92,7 @@ def load_settings() -> Settings:
     active_broker = env.get("ACTIVE_BROKER", env.get("BROKER", "indmoney")).strip().lower()
     raw_mode = env.get("TRADING_MODE", env.get("MODE", "paper")).strip().lower()
     trading_mode = "live" if raw_mode in ("live", "real") else "paper"
+    timeframe_minutes = parse_timeframe(env.get("TIMEFRAME", env.get("CANDLE_TIMEFRAME", "1m")))
     return Settings(
         active_broker=active_broker,
         trading_mode=trading_mode,
@@ -81,4 +111,5 @@ def load_settings() -> Settings:
         force_exit=time(int(hh), int(mm)),
         top_n=int(env.get("TOP_N", 5)),
         enforce_risk_limit=env.get("ENFORCE_RISK_LIMIT", "true").lower() == "true",
+        timeframe_minutes=timeframe_minutes,
     )
